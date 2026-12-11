@@ -1,0 +1,92 @@
+mod agent;
+mod mcp;
+mod sse;
+mod tools;
+mod tui;
+
+use agent::{Chat, Config, Headless};
+
+const HELP: &str = "\
+rcode — minimal terminal coding agent (OpenAI-compatible APIs)
+
+USAGE:
+  rcode                 start the TUI
+  rcode -p \"prompt\"     one-shot, print the answer, exit
+  rcode -p \"...\" -y     one-shot with tools auto-approved
+
+OPTIONS:
+  -p, --print <PROMPT>   non-interactive mode
+  -y, --yes              approve mutating tools without asking (one-shot only)
+      --model <MODEL>    default: $MODEL or gpt-4o-mini
+      --base-url <URL>   default: $OPENAI_BASE_URL or https://api.openai.com/v1
+      --max-turns <N>    tool rounds per request, default 40
+  -h, --help
+
+ENV:
+  OPENAI_API_KEY, OPENAI_BASE_URL, MODEL
+
+Works with any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio, vLLM).
+";
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let mut prompt: Option<String> = None;
+    let mut yes = false;
+    let mut model = std::env::var("MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+    let mut base_url = std::env::var("OPENAI_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+    let mut max_turns = 40usize;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            "-y" | "--yes" => yes = true,
+            "-p" | "--print" => {
+                prompt = Some(args.next().ok_or_else(|| anyhow::anyhow!("-p needs a prompt"))?)
+            }
+            "--model" => model = args.next().ok_or_else(|| anyhow::anyhow!("--model needs a value"))?,
+            "--base-url" => {
+                base_url = args.next().ok_or_else(|| anyhow::anyhow!("--base-url needs a value"))?
+            }
+            "--max-turns" => {
+                max_turns = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--max-turns needs a value"))?
+                    .parse()?
+            }
+            other => anyhow::bail!("unknown argument '{other}' (try --help)"),
+        }
+    }
+
+    let cfg = Config {
+        model,
+        base_url,
+        api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+        max_turns,
+    };
+    let root = std::env::current_dir()?;
+
+    match prompt {
+        Some(prompt) => {
+            let mut ui = Headless { approve: yes };
+            let mut chat = Chat::new(cfg, root);
+            for note in chat.notes() {
+                eprintln!("[mcp] {note}");
+            }
+            chat.send(&prompt, &mut ui)?;
+            println!();
+            Ok(())
+        }
+        None => tui::run(cfg),
+    }
+}

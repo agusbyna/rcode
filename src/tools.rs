@@ -1,0 +1,368 @@
+//! Tool schemas and execution. Every tool returns text for the model, errors included.
+
+use crate::agent::Ui;
+use globset::{Glob, GlobSetBuilder};
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MAX_OUTPUT: usize = 20_000;
+
+pub fn specs() -> Value {
+    json!([
+        {"type":"function","function":{"name":"bash","description":"Run a shell command in the workspace. Returns stdout+stderr.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","description":"seconds before the command is killed, default 120, max 600"}},"required":["command"]}}},
+        {"type":"function","function":{"name":"read","description":"Read a text file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines, default 400"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"write","description":"Create or overwrite a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+        {"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. Fails if the old string is absent, or matches more than once unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
+        {"type":"function","function":{"name":"glob","description":"Find files by glob pattern, e.g. 'src/**/*.rs'.","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}},
+        {"type":"function","function":{"name":"grep","description":"Search file contents with a regex.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"}},"required":["pattern"]}}}
+    ])
+}
+
+fn is_mutating(name: &str) -> bool {
+    matches!(name, "bash" | "write" | "edit")
+}
+
+pub fn clip(mut text: String) -> String {
+    if text.chars().count() > MAX_OUTPUT {
+        let cut: String = text.chars().take(MAX_OUTPUT).collect();
+        text = format!("{cut}\n[output truncated at {MAX_OUTPUT} chars]");
+    }
+    text
+}
+
+fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn resolve(root: &Path, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+pub fn exec(name: &str, args: &Value, root: &Path, ui: &mut dyn Ui) -> String {
+    let preview = args.to_string();
+    ui.tool_start(name, &preview);
+    if is_mutating(name) && !ui.ask(&format!("allow {name}? {preview}")) {
+        let denied = format!("tool '{name}' denied by user");
+        ui.tool_done(name, &denied);
+        return denied;
+    }
+    let result = clip(run(name, args, root));
+    ui.tool_done(name, &result);
+    result
+}
+
+fn run(name: &str, args: &Value, root: &Path) -> String {
+    match name {
+        "bash" => bash(arg(args, "command"), args, root),
+        "read" => read(arg(args, "path"), args, root),
+        "write" => write(arg(args, "path"), arg(args, "content"), root),
+        "edit" => edit(arg(args, "path"), args, root),
+        "glob" => glob(arg(args, "pattern"), root),
+        "grep" => grep(args, root),
+        other => format!("unknown tool '{other}'"),
+    }
+}
+
+fn bash(command: &str, args: &Value, root: &Path) -> String {
+    if command.trim().is_empty() {
+        return "error: empty command".into();
+    }
+    let secs = args
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(120)
+        .clamp(1, 600);
+    let mut child = match Command::new("bash")
+        .arg("-lc")
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("error: {e}"),
+    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_reader = std::thread::spawn(move || read_capped(stdout));
+    let stderr_reader = std::thread::spawn(move || read_capped(stderr));
+
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => return format!("error: {e}"),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = true;
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut text = String::new();
+    let out = stdout_reader.join().unwrap_or_default();
+    let err = stderr_reader.join().unwrap_or_default();
+    if !out.is_empty() {
+        text.push_str(&out);
+    }
+    if !err.is_empty() {
+        text.push_str(&format!("\n[stderr]\n{err}"));
+    }
+    if timed_out {
+        text.push_str(&format!("\n[timed out after {secs}s]"));
+    } else if let Some(status) = status {
+        if !status.success() {
+            text.push_str(&format!("\n[exit {}]", status.code().unwrap_or(-1)));
+        }
+    }
+    if text.trim().is_empty() {
+        text = "[no output]".into();
+    }
+    text
+}
+
+fn read_capped(mut reader: impl Read) -> String {
+    const CAP: usize = 64 * 1024;
+    let mut stored = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stored.len() < CAP {
+                    let take = (CAP - stored.len()).min(n);
+                    stored.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&stored).into_owned()
+}
+
+fn read(path: &str, args: &Value, root: &Path) -> String {
+    let p = resolve(root, path);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400) as usize;
+    let file = match fs::File::open(&p) {
+        Ok(f) => f,
+        Err(e) => return format!("error: {e}"),
+    };
+    let mut out = String::new();
+    let mut total = 0usize;
+    for (idx, line) in BufReader::new(file).lines().enumerate() {
+        let idx = idx + 1;
+        let Ok(line) = line else { continue };
+        total = idx;
+        if idx < offset {
+            continue;
+        }
+        if idx >= offset + limit {
+            out.push_str(&format!("[... line {idx} onward not shown]\n"));
+            break;
+        }
+        out.push_str(&format!("{idx:>6}\t{line}\n"));
+    }
+    if total == 0 {
+        return "[empty file]".into();
+    }
+    out
+}
+
+fn write(path: &str, content: &str, root: &Path) -> String {
+    let p = resolve(root, path);
+    if let Some(parent) = p.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return format!("error: {e}");
+        }
+    }
+    match fs::write(&p, content) {
+        Ok(()) => format!("wrote {} bytes to {}", content.len(), p.display()),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+fn edit(path: &str, args: &Value, root: &Path) -> String {
+    let p = resolve(root, path);
+    let old = arg(args, "old_string");
+    let new = arg(args, "new_string");
+    let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+    if old.is_empty() {
+        return "error: old_string is empty".into();
+    }
+    let text = match fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) => return format!("error: {e}"),
+    };
+    let count = text.matches(old).count();
+    if count == 0 {
+        return "error: old_string not found".into();
+    }
+    if count > 1 && !replace_all {
+        return format!("error: old_string matches {count} times; add context or set replace_all");
+    }
+    let updated = if replace_all {
+        text.replace(old, new)
+    } else {
+        text.replacen(old, new, 1)
+    };
+    match fs::write(&p, updated) {
+        Ok(()) => format!("replaced {count} occurrence(s) in {}", p.display()),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+fn glob(pattern: &str, root: &Path) -> String {
+    let glob = match Glob::new(pattern) {
+        Ok(g) => g.compile_matcher(),
+        Err(e) => return format!("error: invalid glob: {e}"),
+    };
+    let mut found = Vec::new();
+    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        if glob.is_match(rel) {
+            found.push(rel.display().to_string());
+            if found.len() >= 200 {
+                found.push("[... truncated at 200 files]".into());
+                break;
+            }
+        }
+    }
+    found.sort();
+    if found.is_empty() {
+        "no files matched".into()
+    } else {
+        found.join("\n")
+    }
+}
+
+fn grep(args: &Value, root: &Path) -> String {
+    let pattern = arg(args, "pattern");
+    let glob = arg(args, "glob");
+    let insensitive = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
+    let re = match RegexBuilder::new(pattern).case_insensitive(insensitive).build() {
+        Ok(r) => r,
+        Err(e) => return format!("error: invalid regex: {e}"),
+    };
+    let mut builder = GlobSetBuilder::new();
+    if !glob.is_empty() {
+        match Glob::new(glob) {
+            Ok(g) => {
+                builder.add(g);
+            }
+            Err(e) => return format!("error: invalid glob: {e}"),
+        }
+    }
+    let filter = builder.build().ok();
+
+    let mut out = String::new();
+    let mut hits = 0usize;
+    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        if let Some(f) = &filter {
+            if !f.is_match(rel) {
+                continue;
+            }
+        }
+        let Ok(bytes) = fs::read(path) else { continue };
+        if bytes.len() > 2_000_000 || bytes.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                out.push_str(&format!("{}:{}: {}\n", rel.display(), idx + 1, line.trim_end()));
+                hits += 1;
+                if hits >= 200 {
+                    out.push_str("[... truncated at 200 matches]\n");
+                    return out;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        "no matches".into()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rcode-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn edit_requires_unique_match() {
+        let dir = tempdir();
+        let file = dir.join("a.txt");
+        fs::write(&file, "x x").unwrap();
+        let dup = edit("a.txt", &json!({"old_string":"x","new_string":"y"}), &dir);
+        assert!(dup.contains("matches 2 times"), "{dup}");
+        let all = edit(
+            "a.txt",
+            &json!({"old_string":"x","new_string":"y","replace_all":true}),
+            &dir,
+        );
+        assert!(all.contains("2 occurrence"), "{all}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "y y");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_and_grep_find_files() {
+        let dir = tempdir();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "fn hello() {}\n").unwrap();
+        let g = glob("src/**/*.rs", &dir);
+        assert!(g.contains("src/lib.rs"), "glob returned: {g:?}");
+        let hit = grep(&json!({"pattern":"hello","glob":"*.rs"}), &dir);
+        assert!(hit.contains("src/lib.rs:1"), "{hit}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specs_are_valid_json_schema_objects() {
+        for spec in specs().as_array().unwrap() {
+            assert_eq!(spec["type"], "function");
+            assert!(spec["function"]["name"].is_string());
+            assert_eq!(spec["function"]["parameters"]["type"], "object");
+        }
+    }
+}
