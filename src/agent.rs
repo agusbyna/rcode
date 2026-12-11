@@ -100,6 +100,8 @@ pub struct Config {
     pub base_url: String,
     pub api_key: String,
     pub max_turns: usize,
+    /// Context window of the model in tokens; 0 disables auto-compact.
+    pub context_tokens: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -120,6 +122,8 @@ pub struct Chat {
     model: String,
     default_model: String,
     usage: Totals,
+    /// Prompt tokens of the most recent request; drives auto-compact.
+    last_prompt: u64,
     auto_approve: bool,
     instructions: Vec<String>,
 }
@@ -154,6 +158,7 @@ impl Chat {
             mcp_tools,
             notes,
             usage: Totals::default(),
+            last_prompt: 0,
             auto_approve: false,
             instructions: instruction_names,
         }
@@ -168,6 +173,7 @@ impl Chat {
     pub fn clear(&mut self) {
         self.history.truncate(1);
         self.usage = Totals::default();
+        self.last_prompt = 0;
     }
 
     pub fn set_model(&mut self, name: &str) -> String {
@@ -237,6 +243,24 @@ impl Chat {
         out
     }
 
+    /// Compacts once the last prompt reached 75% of the context window.
+    /// A failure is reported and skipped; the session continues uncompacted.
+    fn auto_compact(&mut self, ui: &mut dyn Ui) {
+        let limit = self.cfg.context_tokens;
+        if limit == 0 || self.last_prompt.saturating_mul(4) < limit.saturating_mul(3) {
+            return;
+        }
+        let before = self.last_prompt;
+        // Reset first so a failing compact is not retried on every turn.
+        self.last_prompt = 0;
+        match self.compact("", ui) {
+            Ok(()) => ui.info(&format!(
+                "auto-compact: prompt was {before} of {limit} tokens"
+            )),
+            Err(e) => ui.info(&format!("auto-compact skipped: {e}")),
+        }
+    }
+
     pub fn compact(&mut self, focus: &str, ui: &mut dyn Ui) -> anyhow::Result<()> {
         let before = self.history.len();
         if before <= 3 {
@@ -267,6 +291,7 @@ impl Chat {
         self.history.push(Msg::User(format!(
             "Summary of the conversation so far:\n\n{summary}"
         )));
+        self.last_prompt = 0;
         ui.info(&format!("compacted {before} messages into a summary"));
         Ok(())
     }
@@ -389,6 +414,8 @@ impl Chat {
     }
 
     pub fn send(&mut self, input: &str, ui: &mut dyn Ui) -> anyhow::Result<()> {
+        // Between user turns only: compacting mid tool loop would drop pending tool results.
+        self.auto_compact(ui);
         self.history.push(Msg::User(input.to_string()));
         for _ in 0..self.cfg.max_turns {
             let (content, calls, usage) = self.turn(ui)?;
@@ -396,6 +423,7 @@ impl Chat {
             if let Some(usage) = usage {
                 self.usage.prompt += usage.prompt;
                 self.usage.completion += usage.completion;
+                self.last_prompt = usage.prompt;
                 ui.usage(usage.prompt, usage.completion);
             }
             self.history.push(Msg::Assistant {

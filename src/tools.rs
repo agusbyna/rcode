@@ -13,12 +13,18 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_OUTPUT: usize = 20_000;
+/// Tool output longer than this is cut from the middle: the start and the end
+/// stay, since errors and exit status usually come last.
+const MAX_OUTPUT: usize = 12_000;
+const HEAD_CHARS: usize = 8_000;
+const TAIL_CHARS: usize = 4_000;
+/// A grep hit keeps at most this many characters of its line.
+const MAX_MATCH_CHARS: usize = 200;
 
 pub fn specs() -> Value {
     json!([
         {"type":"function","function":{"name":"bash","description":"Run a shell command in the workspace. Returns stdout+stderr.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","description":"seconds before the command is killed, default 120, max 600"}},"required":["command"]}}},
-        {"type":"function","function":{"name":"read","description":"Read a text file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines, default 400"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"read","description":"Read a text file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines, default 200"}},"required":["path"]}}},
         {"type":"function","function":{"name":"write","description":"Create or overwrite a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
         {"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. Fails if the old string is absent, or matches more than once unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
         {"type":"function","function":{"name":"glob","description":"Find files by glob pattern, e.g. 'src/**/*.rs'.","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}},
@@ -30,12 +36,23 @@ fn is_mutating(name: &str) -> bool {
     matches!(name, "bash" | "write" | "edit")
 }
 
-pub fn clip(mut text: String) -> String {
-    if text.chars().count() > MAX_OUTPUT {
-        let cut: String = text.chars().take(MAX_OUTPUT).collect();
-        text = format!("{cut}\n[output truncated at {MAX_OUTPUT} chars]");
+pub fn clip(text: String) -> String {
+    let total = text.chars().count();
+    if total <= MAX_OUTPUT {
+        return text;
     }
-    text
+    let head: String = text.chars().take(HEAD_CHARS).collect();
+    let tail: String = text.chars().skip(total - TAIL_CHARS).collect();
+    let omitted = total - HEAD_CHARS - TAIL_CHARS;
+    format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
+}
+
+fn clip_line(line: &str) -> String {
+    if line.chars().count() <= MAX_MATCH_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MAX_MATCH_CHARS).collect();
+    format!("{cut}…")
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -199,7 +216,7 @@ fn reader_output(rx: mpsc::Receiver<String>, buf: &Arc<Mutex<String>>) -> String
 fn read(path: &str, args: &Value, root: &Path) -> String {
     let p = resolve(root, path);
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
     let file = match fs::File::open(&p) {
         Ok(f) => f,
         Err(e) => return format!("error: {e}"),
@@ -334,7 +351,12 @@ fn grep(args: &Value, root: &Path) -> String {
         let text = String::from_utf8_lossy(&bytes);
         for (idx, line) in text.lines().enumerate() {
             if re.is_match(line) {
-                out.push_str(&format!("{}:{}: {}\n", rel.display(), idx + 1, line.trim_end()));
+                out.push_str(&format!(
+                    "{}:{}: {}\n",
+                    rel.display(),
+                    idx + 1,
+                    clip_line(line.trim_end())
+                ));
                 hits += 1;
                 if hits >= 200 {
                     out.push_str("[... truncated at 200 matches]\n");
@@ -410,6 +432,24 @@ mod tests {
         assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
         assert!(out.contains("timed out after 1s"), "{out}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_keeps_head_and_tail() {
+        let text: String = (0..30_000).map(|i| if i % 1000 == 0 { '\n' } else { 'x' }).collect();
+        let out = clip(text.clone());
+        assert!(out.chars().count() < text.chars().count());
+        assert!(out.contains("chars omitted"), "{}", &out[..200.min(out.len())]);
+        assert!(out.starts_with(&text[..HEAD_CHARS]));
+        assert!(out.ends_with(&text[text.len() - TAIL_CHARS..]));
+        assert_eq!(clip("short".into()), "short");
+    }
+
+    #[test]
+    fn clip_line_cuts_long_matches() {
+        let long = "a".repeat(500);
+        assert_eq!(clip_line(&long).chars().count(), MAX_MATCH_CHARS + 1);
+        assert_eq!(clip_line("short"), "short");
     }
 
     #[test]

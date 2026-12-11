@@ -82,15 +82,19 @@ Config:
 | `OPENAI_API_KEY` | empty (fine for local servers) |
 | `MODEL` / `--model` | `gpt-4o-mini` |
 | `--max-turns` | 40 tool rounds per request (min 1) |
+| `--context-tokens` / `RCODE_CONTEXT_TOKENS` | off; auto-compact when the last prompt reaches 75% of this window |
 
 `--version` prints the build.
 
 Tools: `bash`, `read`, `write`, `edit`, `glob`, `grep`.
 
 - `bash` takes an optional `timeout` in seconds (default 120, clamped 1–600).
-  Output is drained on separate threads, capped at 64 KiB, then clipped to 20 KiB.
-  A killed command reports `[timed out after Ns]` at the deadline even when its
-  children keep the pipes open.
+  Output is drained on separate threads, capped at 64 KiB. Tool output over 12,000
+  characters keeps its first 8,000 and last 4,000 characters, since errors and exit
+  status usually come last. A killed command reports `[timed out after Ns]` at the
+  deadline even when its children keep the pipes open.
+- `read` returns 200 lines by default (`limit` raises it); `grep` cuts each matching
+  line to 200 characters.
 - Mutating tools (`bash`, `write`, `edit`) ask for approval in the TUI (`y` allows,
   `n`/Esc denies); `-p` denies them unless `--yes` is passed.
 - History lives for the session; `/clear` forgets it and Ctrl-C quits.

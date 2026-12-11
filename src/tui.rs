@@ -961,6 +961,7 @@ mod tests {
             base_url: "http://127.0.0.1/v1".into(),
             api_key: String::new(),
             max_turns: 4,
+            context_tokens: 0,
         })
     }
 

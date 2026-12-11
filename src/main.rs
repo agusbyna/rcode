@@ -21,11 +21,13 @@ OPTIONS:
       --model <MODEL>    default: $MODEL or gpt-4o-mini
       --base-url <URL>   default: $OPENAI_BASE_URL or https://api.openai.com/v1
       --max-turns <N>    tool rounds per request, default 40 (min 1)
+      --context-tokens <N>  auto-compact at 75% of this window; default off
+                           (env RCODE_CONTEXT_TOKENS)
   -V, --version          print version
   -h, --help
 
 ENV:
-  OPENAI_API_KEY, OPENAI_BASE_URL, MODEL
+  OPENAI_API_KEY, OPENAI_BASE_URL, MODEL, RCODE_CONTEXT_TOKENS
 
 TUI:
   /help lists commands; PgUp/PgDn or the wheel scroll; Ctrl-C quits.
@@ -47,6 +49,10 @@ fn run() -> anyhow::Result<()> {
     let mut base_url = std::env::var("OPENAI_BASE_URL")
         .unwrap_or_else(|_| "https://api.openai.com/v1".into());
     let mut max_turns = 40usize;
+    let mut context_tokens: u64 = std::env::var("RCODE_CONTEXT_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -73,6 +79,12 @@ fn run() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--max-turns needs a value"))?
                     .parse()?
             }
+            "--context-tokens" => {
+                context_tokens = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--context-tokens needs a value"))?
+                    .parse()?
+            }
             other => anyhow::bail!("unknown argument '{other}' (try --help)"),
         }
     }
@@ -86,6 +98,7 @@ fn run() -> anyhow::Result<()> {
         base_url,
         api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
         max_turns,
+        context_tokens,
     };
     let root = std::env::current_dir()?;
 
