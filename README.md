@@ -43,7 +43,43 @@ TUI:
 - The header shows the model, endpoint and cumulative token usage when the provider
   reports it (`stream_options.include_usage`); a spinner and elapsed time show
   while a request runs.
-- Commands: `/help`, `/clear` (forget the conversation), `/quit`.
+- Commands: see below. Type `/` to see matching names and press Tab to
+  complete one.
+
+## Commands
+
+Commands exist in the TUI and are recognized only at the start of an input line.
+The first word after `/` is the name; the rest becomes its arguments.
+
+| Command | What it does |
+|---|---|
+| `/help` | List commands and keys |
+| `/clear` (`/new`, `/reset`) | Forget the conversation and token counters |
+| `/diff` | Show `git status --short`, `git diff --stat`, and `git diff` |
+| `/cost` (`/tokens`) | Show cumulative input/output tokens and request count |
+| `/model` | Show the active model |
+| `/model <name>` | Use that model for the next turn |
+| `/model default` | Return to the startup model |
+| `/compact [focus]` | Summarize the conversation and replace the history |
+| `/permissions` | Show the approval mode |
+| `/permissions auto` | Auto-approve mutating tools and MCP calls |
+| `/permissions ask` | Ask before every mutating tool and MCP call |
+| `/mcp` | List MCP servers, tool counts, and startup notes |
+| `/status` | Show model, endpoint, workspace, approvals, messages, tokens, MCP |
+| `/init` | Ask the model to create or update `AGENTS.md` |
+| `/review` | Ask the model to review the current diff |
+| `/quit` (`/exit`) | Exit |
+
+`/diff` and `/cost` are local; `/model`, `/permissions`, `/compact`, `/mcp`,
+and `/status` update the agent state. `/init` and `/review` send a prompt to the
+model, so they use tools and approvals like a normal task.
+
+## Project instructions
+
+`AGENTS.md` and `RCODE.md` in the workspace root are loaded into the system
+prompt at startup (up to 16 KiB each; `RCODE.md` is appended after `AGENTS.md`).
+`/status` lists which files were loaded. `/init` asks the model to create or
+update `AGENTS.md`; restart rcode afterwards so the new file is loaded.
 
 ## MCP
 
@@ -86,7 +122,8 @@ through a real PTY (`/help`, approval, startup note).
 ## Limits (deliberately out of scope)
 
 - One provider protocol; an Anthropic Messages adapter would be a second client.
-- No subagents, hooks, skills, worktrees, or session persistence.
+- No subagents, hooks, skills, custom commands, autocomplete, provider profiles,
+  worktrees, or session persistence; the command set is built in.
 - No sandbox: `bash` runs arbitrary commands as you. Mutating tools confirm first.
 - Parallel tool calls from the model run sequentially.
 - The TUI needs a real terminal; Windows is untested.

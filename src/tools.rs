@@ -51,10 +51,16 @@ fn resolve(root: &Path, p: &str) -> PathBuf {
     }
 }
 
-pub fn exec(name: &str, args: &Value, root: &Path, ui: &mut dyn Ui) -> String {
+pub fn exec(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    ui: &mut dyn Ui,
+    auto_approve: bool,
+) -> String {
     let preview = args.to_string();
     ui.tool_start(name, &preview);
-    if is_mutating(name) && !ui.ask(&format!("allow {name}? {preview}")) {
+    if is_mutating(name) && !auto_approve && !ui.ask(&format!("allow {name}? {preview}")) {
         let denied = format!("tool '{name}' denied by user");
         ui.tool_done(name, &denied);
         return denied;

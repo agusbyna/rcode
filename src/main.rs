@@ -1,4 +1,5 @@
 mod agent;
+mod commands;
 mod mcp;
 mod sse;
 mod tools;
@@ -27,7 +28,7 @@ ENV:
   OPENAI_API_KEY, OPENAI_BASE_URL, MODEL
 
 TUI:
-  /help, /clear, /quit; PgUp/PgDn or the wheel scroll; Ctrl-C quits.
+  /help lists commands; PgUp/PgDn or the wheel scroll; Ctrl-C quits.
 
 Works with any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio, vLLM).
 ";
@@ -92,6 +93,7 @@ fn run() -> anyhow::Result<()> {
         Some(prompt) => {
             let mut ui = Headless { approve: yes };
             let mut chat = Chat::new(cfg, root);
+            chat.set_auto_approve(yes);
             for note in chat.notes() {
                 eprintln!("[mcp] {note}");
             }

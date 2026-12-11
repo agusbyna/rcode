@@ -1,6 +1,7 @@
 //! TUI: transcript + input, agent runs on a worker thread and asks for approval.
 
 use crate::agent::{Chat, Config, Ui};
+use crate::commands;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
@@ -16,10 +17,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const INIT_PROMPT: &str = "Inspect this repository and create or update AGENTS.md with the instructions a coding agent needs: build, test, lint, style, architecture, and pitfalls. Keep it under 80 lines. Use the write or edit tool; it asks for approval. After writing, tell me to restart rcode so AGENTS.md is loaded.";
+
+const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository. Run `git diff` (and `git status`) with the bash tool; it asks for approval. Report correctness bugs, missing tests, and risks. Do not change files unless I ask. Keep the review short.";
 
 pub enum Ev {
     Token(String),
@@ -28,12 +34,20 @@ pub enum Ev {
     Ask(String, Sender<bool>),
     Notice(String),
     Usage(u64, u64),
+    Info(String),
+    Model(String),
+    AutoApprove(bool),
     Done(Result<(), String>),
 }
 
 pub enum In {
     Submit(String),
     Clear,
+    SetModel(String),
+    SetAutoApprove(bool),
+    Compact(String),
+    Status,
+    Mcp,
 }
 
 struct TuiUi {
@@ -60,6 +74,15 @@ impl Ui for TuiUi {
     fn usage(&mut self, prompt: u64, completion: u64) {
         let _ = self.tx.send(Ev::Usage(prompt, completion));
     }
+    fn info(&mut self, text: &str) {
+        let _ = self.tx.send(Ev::Info(text.to_string()));
+    }
+    fn model(&mut self, name: &str) {
+        let _ = self.tx.send(Ev::Model(name.to_string()));
+    }
+    fn auto_approve(&mut self, on: bool) {
+        let _ = self.tx.send(Ev::AutoApprove(on));
+    }
 }
 
 struct App {
@@ -78,8 +101,11 @@ struct App {
     view_height: usize,
     model: String,
     base_url: String,
+    root: PathBuf,
+    auto_approve: bool,
     tokens_in: u64,
     tokens_out: u64,
+    requests: u64,
 }
 
 impl App {
@@ -100,8 +126,11 @@ impl App {
             view_height: 10,
             model: cfg.model.clone(),
             base_url: cfg.base_url.clone(),
+            root: std::env::current_dir().unwrap_or_default(),
+            auto_approve: false,
             tokens_in: 0,
             tokens_out: 0,
+            requests: 0,
         };
         app.welcome();
         app
@@ -169,6 +198,22 @@ impl App {
             text.to_string(),
             Style::default().fg(Color::Yellow),
         )));
+    }
+
+    fn info(&mut self, text: &str) {
+        self.blank();
+        let text = if text.trim().is_empty() {
+            "[no output]"
+        } else {
+            text
+        };
+        for line in text.lines() {
+            self.line(Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        self.blank();
     }
 
     fn user(&mut self, text: &str) {
@@ -268,6 +313,26 @@ impl App {
     }
 
     /// Returns false when the UI should quit.
+    fn send_prompt(&mut self, display: &str, prompt: String, in_tx: &Sender<In>) -> bool {
+        if self.busy {
+            self.blank();
+            self.warn("wait for the current turn");
+            return true;
+        }
+        self.blank();
+        self.user(display);
+        self.blank();
+        self.busy = true;
+        self.started = Some(Instant::now());
+        if in_tx.send(In::Submit(prompt)).is_err() {
+            self.busy = false;
+            self.started = None;
+            return false;
+        }
+        true
+    }
+
+    /// Returns false when the UI should quit.
     fn submit(&mut self, in_tx: &Sender<In>) -> bool {
         let text: String = self.input.iter().copied().collect();
         let trimmed = text.trim().to_string();
@@ -287,33 +352,26 @@ impl App {
         }
         self.hist_index = self.history.len();
         if let Some(command) = trimmed.strip_prefix('/') {
-            return self.command(command.trim(), in_tx);
+            return self.command(command, in_tx);
         }
-        self.blank();
-        self.user(&trimmed);
-        self.blank();
-        self.busy = true;
-        self.started = Some(Instant::now());
-        if in_tx.send(In::Submit(trimmed)).is_err() {
-            self.busy = false;
-            self.started = None;
-            return false;
-        }
-        true
+        let prompt = trimmed.clone();
+        self.send_prompt(&trimmed, prompt, in_tx)
     }
 
-    fn command(&mut self, command: &str, in_tx: &Sender<In>) -> bool {
-        match command {
+    fn command(&mut self, input: &str, in_tx: &Sender<In>) -> bool {
+        let Some(invocation) = commands::parse_body(input) else {
+            return true;
+        };
+        let name = invocation.name.to_ascii_lowercase();
+        let args = invocation.args;
+        let Some(spec) = commands::find(&name) else {
+            self.blank();
+            self.warn(&format!("unknown command '/{name}' (try /help)"));
+            return true;
+        };
+        match spec.name {
             "help" => {
-                self.blank();
-                self.line(Line::from(Span::styled(
-                    "commands: /help, /clear, /quit",
-                    Style::default().fg(Color::Cyan),
-                )));
-                self.line(Line::from(Span::styled(
-                    "keys: Enter send · Up/Down history · PgUp/PgDn or wheel scroll · Ctrl-End follow · Esc clear",
-                    Style::default().fg(Color::DarkGray),
-                )));
+                self.commands_help();
                 true
             }
             "clear" => {
@@ -328,22 +386,157 @@ impl App {
                     self.draft.clear();
                     self.tokens_in = 0;
                     self.tokens_out = 0;
+                    self.requests = 0;
                     self.follow = true;
                     self.scroll = 0;
                     let _ = in_tx.send(In::Clear);
                 }
                 true
             }
-            "quit" | "exit" => false,
-            other => {
-                self.blank();
-                self.line(Line::from(Span::styled(
-                    format!("unknown command '/{other}' (try /help)"),
-                    Style::default().fg(Color::Yellow),
-                )));
+            "quit" => false,
+            "diff" => {
+                let text = commands::git_diff(&self.root);
+                self.info(&text);
                 true
             }
+            "cost" => {
+                self.info(&format!(
+                    "tokens: {} in / {} out · requests: {}",
+                    tokens(self.tokens_in),
+                    tokens(self.tokens_out),
+                    self.requests
+                ));
+                true
+            }
+            "model" => {
+                if args.is_empty() {
+                    self.info(&format!("model: {}", self.model));
+                } else if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /model");
+                } else {
+                    let _ = in_tx.send(In::SetModel(args.to_string()));
+                }
+                true
+            }
+            "compact" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /compact");
+                } else {
+                    let display = if args.is_empty() {
+                        "/compact".to_string()
+                    } else {
+                        format!("/compact {args}")
+                    };
+                    self.blank();
+                    self.user(&display);
+                    self.blank();
+                    self.busy = true;
+                    self.started = Some(Instant::now());
+                    if in_tx.send(In::Compact(args.to_string())).is_err() {
+                        self.busy = false;
+                        self.started = None;
+                        return false;
+                    }
+                }
+                true
+            }
+            "permissions" => {
+                let arg = args.to_ascii_lowercase();
+                if arg.is_empty() {
+                    self.info(&format!(
+                        "auto-approve: {}",
+                        if self.auto_approve { "on" } else { "off" }
+                    ));
+                } else if matches!(arg.as_str(), "auto" | "on" | "yes" | "ask" | "off" | "no") {
+                    if self.busy {
+                        self.blank();
+                        self.warn("wait for the current turn before /permissions");
+                    } else {
+                        let on = matches!(arg.as_str(), "auto" | "on" | "yes");
+                        let _ = in_tx.send(In::SetAutoApprove(on));
+                    }
+                } else {
+                    self.blank();
+                    self.warn("usage: /permissions [auto|ask]");
+                }
+                true
+            }
+            "mcp" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /mcp");
+                } else {
+                    let _ = in_tx.send(In::Mcp);
+                }
+                true
+            }
+            "status" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /status");
+                } else {
+                    let _ = in_tx.send(In::Status);
+                }
+                true
+            }
+            "init" => self.send_prompt("/init", INIT_PROMPT.to_string(), in_tx),
+            "review" => self.send_prompt("/review", REVIEW_PROMPT.to_string(), in_tx),
+            _ => true,
         }
+    }
+
+    fn commands_help(&mut self) {
+        self.info(&commands::help_text());
+        self.info(
+            "keys: Enter send · Up/Down history · PgUp/PgDn or wheel scroll · Ctrl-End follow · Esc clear",
+        );
+    }
+
+    fn command_prefix(&self) -> Option<String> {
+        if self.input.first() != Some(&'/') {
+            return None;
+        }
+        if self.input.iter().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        Some(self.input.iter().skip(1).copied().collect())
+    }
+
+    fn complete_command(&mut self) {
+        let Some(prefix) = self.command_prefix() else {
+            return;
+        };
+        let matches = commands::match_names(&prefix);
+        if matches.len() == 1 {
+            self.input = format!("/{} ", matches[0]).chars().collect();
+            self.cursor = self.input.len();
+        } else if matches.len() > 1 {
+            let common = common_prefix(&matches);
+            if common.len() > prefix.len() {
+                self.input = format!("/{common}").chars().collect();
+                self.cursor = self.input.len();
+            }
+        }
+    }
+
+    fn command_footer(&self) -> Option<String> {
+        if self.busy || self.confirm.is_some() {
+            return None;
+        }
+        let prefix = self.command_prefix()?;
+        let matches = commands::match_names(&prefix);
+        if matches.is_empty() {
+            return None;
+        }
+        let shown: Vec<String> = matches
+            .iter()
+            .take(5)
+            .map(|name| format!("/{name}"))
+            .collect();
+        let more = if matches.len() > shown.len() { " …" } else { "" };
+        Some(format!(" {}  ·  Tab complete{more}", shown.join("  ")))
     }
 
     /// Returns false when the UI should quit.
@@ -351,6 +544,10 @@ impl App {
         match key.code {
             KeyCode::Enter if !self.busy && !self.input.is_empty() => self.submit(in_tx),
             KeyCode::Enter => true,
+            KeyCode::Tab => {
+                self.complete_command();
+                true
+            }
             KeyCode::Backspace => {
                 self.backspace();
                 true
@@ -459,7 +656,11 @@ impl App {
                 Ev::Usage(prompt, completion) => {
                     self.tokens_in += prompt;
                     self.tokens_out += completion;
+                    self.requests += 1;
                 }
+                Ev::Info(text) => self.info(&text),
+                Ev::Model(name) => self.model = name,
+                Ev::AutoApprove(on) => self.auto_approve = on,
                 Ev::Done(result) => {
                     self.busy = false;
                     self.started = None;
@@ -496,6 +697,23 @@ fn tokens(count: u64) -> String {
     }
 }
 
+fn common_prefix(names: &[String]) -> String {
+    let Some(first) = names.first() else {
+        return String::new();
+    };
+    let mut end = first.len();
+    for name in &names[1..] {
+        let mut index = 0;
+        let first_bytes = first.as_bytes();
+        let name_bytes = name.as_bytes();
+        while index < end && index < name_bytes.len() && first_bytes[index] == name_bytes[index] {
+            index += 1;
+        }
+        end = index;
+    }
+    first[..end].to_string()
+}
+
 pub fn run(cfg: Config) -> anyhow::Result<()> {
     let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
     let (in_tx, in_rx) = mpsc::channel::<In>();
@@ -513,6 +731,25 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
                     let _ = ui.tx.send(Ev::Done(result));
                 }
                 In::Clear => chat.clear(),
+                In::SetModel(name) => {
+                    let active = chat.set_model(&name);
+                    ui.info(&format!("model: {active}"));
+                    ui.model(&active);
+                }
+                In::SetAutoApprove(on) => {
+                    chat.set_auto_approve(on);
+                    ui.info(&format!(
+                        "auto-approve: {}",
+                        if on { "on" } else { "off" }
+                    ));
+                    ui.auto_approve(on);
+                }
+                In::Compact(focus) => {
+                    let result = chat.compact(&focus, &mut ui).map_err(|e| e.to_string());
+                    let _ = ui.tx.send(Ev::Done(result));
+                }
+                In::Status => ui.info(&chat.status()),
+                In::Mcp => ui.info(&chat.mcp_summary()),
             }
         }
     });
@@ -613,6 +850,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     .areas(frame.area());
 
     let mut header_text = format!(" rcode  ·  {}  ·  {}", app.model, app.base_url);
+    if app.auto_approve {
+        header_text.push_str("  ·  auto-approve");
+    }
     if app.tokens_in + app.tokens_out > 0 {
         header_text.push_str(&format!(
             "  ·  ↑{} ↓{}",
@@ -694,6 +934,8 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             ),
             Style::default().fg(Color::Yellow),
         )
+    } else if let Some(text) = app.command_footer() {
+        (text, Style::default().fg(Color::DarkGray))
     } else if !app.follow {
         (
             " PgDn or Ctrl-End to follow  ·  /help  ·  Ctrl-C quit".to_string(),
@@ -793,5 +1035,42 @@ mod tests {
         assert_eq!(app.input.iter().copied().collect::<String>(), "xab");
         app.delete();
         assert_eq!(app.input.iter().copied().collect::<String>(), "xb");
+    }
+
+    #[test]
+    fn model_permissions_and_compact_reach_the_agent() {
+        let mut app = app();
+        let (tx, rx) = mpsc::channel();
+        typed(&mut app, "/model gpt-4o");
+        assert!(app.submit(&tx));
+        assert!(matches!(rx.try_recv(), Ok(In::SetModel(name)) if name == "gpt-4o"));
+        typed(&mut app, "/permissions auto");
+        assert!(app.submit(&tx));
+        assert!(matches!(rx.try_recv(), Ok(In::SetAutoApprove(true))));
+        typed(&mut app, "/compact");
+        assert!(app.submit(&tx));
+        assert!(app.busy);
+        assert!(matches!(rx.try_recv(), Ok(In::Compact(focus)) if focus.is_empty()));
+    }
+
+    #[test]
+    fn tab_completes_a_command() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        app.complete_command();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "/help ");
+    }
+
+    #[test]
+    fn unknown_command_is_reported() {
+        let mut app = app();
+        let (tx, rx) = mpsc::channel();
+        typed(&mut app, "/nope");
+        assert!(app.submit(&tx));
+        assert!(rx.try_recv().is_err());
+        assert!(app.transcript.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.content.contains("unknown command"))));
     }
 }

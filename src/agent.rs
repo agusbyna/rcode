@@ -1,11 +1,13 @@
 //! Provider client (OpenAI-compatible), conversation state, tool loop.
 
+use crate::commands;
 use crate::mcp::{self, Server, ToolSpec};
 use crate::sse::{self, StreamAcc};
 use crate::tools;
 use serde_json::{Value, json};
+use std::fs;
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub trait Ui {
@@ -17,6 +19,18 @@ pub trait Ui {
     /// Token usage from one provider request, when the provider reports it.
     fn usage(&mut self, prompt: u64, completion: u64) {
         let _ = (prompt, completion);
+    }
+    /// Informational output from a local command.
+    fn info(&mut self, text: &str) {
+        let _ = text;
+    }
+    /// The active model changed.
+    fn model(&mut self, name: &str) {
+        let _ = name;
+    }
+    /// The approval mode changed.
+    fn auto_approve(&mut self, on: bool) {
+        let _ = on;
     }
 }
 
@@ -88,6 +102,13 @@ pub struct Config {
     pub max_turns: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Totals {
+    pub prompt: u64,
+    pub completion: u64,
+    pub requests: u64,
+}
+
 pub struct Chat {
     cfg: Config,
     root: PathBuf,
@@ -96,15 +117,24 @@ pub struct Chat {
     mcp: Vec<Server>,
     mcp_tools: Vec<ToolSpec>,
     notes: Vec<String>,
+    model: String,
+    default_model: String,
+    usage: Totals,
+    auto_approve: bool,
+    instructions: Vec<String>,
 }
 
 impl Chat {
     pub fn new(cfg: Config, root: PathBuf) -> Self {
-        let system = format!(
+        let (instructions, instruction_names) = load_instructions(&root);
+        let mut system = format!(
             "You are rcode, a terminal coding agent working in {}. Use the tools to inspect and change files. \
              Prefer read/edit over rewriting whole files. Run commands to verify changes. Keep replies short.",
             root.display()
         );
+        for (name, text) in &instructions {
+            system.push_str(&format!("\n\n# {name}\n{text}"));
+        }
         let (mcp, mcp_tools, notes) = mcp::start_all(&root);
         // Long streamed replies outlive reqwest's 30s default; only cap connecting.
         let client = reqwest::blocking::Client::builder()
@@ -112,7 +142,10 @@ impl Chat {
             .timeout(None::<Duration>)
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let model = cfg.model.clone();
         Self {
+            model: model.clone(),
+            default_model: model,
             cfg,
             root,
             history: vec![Msg::User(system)],
@@ -120,6 +153,9 @@ impl Chat {
             mcp,
             mcp_tools,
             notes,
+            usage: Totals::default(),
+            auto_approve: false,
+            instructions: instruction_names,
         }
     }
 
@@ -131,6 +167,190 @@ impl Chat {
     /// Drop the conversation, keeping the system prompt.
     pub fn clear(&mut self) {
         self.history.truncate(1);
+        self.usage = Totals::default();
+    }
+
+    pub fn set_model(&mut self, name: &str) -> String {
+        let name = name.trim();
+        if !name.is_empty() {
+            if name.eq_ignore_ascii_case("default") {
+                self.model = self.default_model.clone();
+            } else {
+                self.model = name.to_string();
+            }
+        }
+        self.model.clone()
+    }
+
+    pub fn set_auto_approve(&mut self, on: bool) {
+        self.auto_approve = on;
+    }
+
+    pub fn mcp_summary(&self) -> String {
+        if self.mcp.is_empty() {
+            return "mcp: no servers".to_string();
+        }
+        let mut out = String::from("mcp:");
+        for (index, server) in self.mcp.iter().enumerate() {
+            let tools = self
+                .mcp_tools
+                .iter()
+                .filter(|tool| tool.server == index)
+                .count();
+            out.push_str(&format!("\n  {}: {} tool(s)", server.name, tools));
+        }
+        if !self.notes.is_empty() {
+            out.push_str("\nnotes:");
+            for note in &self.notes {
+                out.push_str(&format!("\n  {note}"));
+            }
+        }
+        out
+    }
+
+    pub fn status(&self) -> String {
+        let mut out = format!(
+            "model: {}\ndefault: {}\nendpoint: {}\nworkspace: {}\nauto-approve: {}\nmessages: {}\ntokens: {} in / {} out · requests: {}\nmcp: {} server(s), {} tool(s)\ninstructions: {}",
+            self.model,
+            self.default_model,
+            self.cfg.base_url,
+            self.root.display(),
+            if self.auto_approve { "on" } else { "off" },
+            self.history.len(),
+            self.usage.prompt,
+            self.usage.completion,
+            self.usage.requests,
+            self.mcp.len(),
+            self.mcp_tools.len(),
+            if self.instructions.is_empty() {
+                "none".to_string()
+            } else {
+                self.instructions.join(", ")
+            },
+        );
+        if !self.notes.is_empty() {
+            out.push_str("\nmcp notes:");
+            for note in &self.notes {
+                out.push_str(&format!("\n  {note}"));
+            }
+        }
+        out
+    }
+
+    pub fn compact(&mut self, focus: &str, ui: &mut dyn Ui) -> anyhow::Result<()> {
+        let before = self.history.len();
+        if before <= 3 {
+            anyhow::bail!("nothing to compact");
+        }
+        let transcript = self.transcript_for_summary();
+        if transcript.trim().is_empty() {
+            anyhow::bail!("nothing to compact");
+        }
+        let system = "You summarize a coding session for another turn. Keep the user's goal, decisions, files touched, commands run, open bugs, constraints, and next steps. Do not call tools. Reply with the summary only, under 800 words.";
+        let mut prompt = format!(
+            "Conversation so far:\n\n{transcript}\n\nWrite a compact summary that lets another turn continue this work."
+        );
+        let focus = focus.trim();
+        if !focus.is_empty() {
+            prompt.push_str(&format!("\nFocus on: {focus}"));
+        }
+        let messages = vec![
+            json!({"role": "system", "content": system}),
+            json!({"role": "user", "content": prompt}),
+        ];
+        let (summary, _) = self.complete(messages, ui)?;
+        let summary = summary.trim();
+        if summary.is_empty() {
+            anyhow::bail!("model returned an empty summary");
+        }
+        self.history.truncate(1);
+        self.history.push(Msg::User(format!(
+            "Summary of the conversation so far:\n\n{summary}"
+        )));
+        ui.info(&format!("compacted {before} messages into a summary"));
+        Ok(())
+    }
+
+    fn complete(
+        &mut self,
+        messages: Vec<Value>,
+        ui: &mut dyn Ui,
+    ) -> anyhow::Result<(String, Option<sse::Usage>)> {
+        let body = json!({
+            "model": self.model.clone(),
+            "messages": messages,
+            "stream": false
+        });
+        let url = format!(
+            "{}/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        );
+        let mut request = self.client.post(&url).json(&body);
+        if !self.cfg.api_key.is_empty() {
+            request = request.bearer_auth(&self.cfg.api_key);
+        }
+        let response = request.send()?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            anyhow::bail!("provider {status}: {}", text.trim());
+        }
+        let value: Value = response.json()?;
+        let content = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let usage = value.get("usage").map(|usage| sse::Usage {
+            prompt: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            completion: usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        });
+        self.usage.requests += 1;
+        if let Some(usage) = usage {
+            self.usage.prompt += usage.prompt;
+            self.usage.completion += usage.completion;
+            ui.usage(usage.prompt, usage.completion);
+        }
+        Ok((content, usage))
+    }
+
+    fn transcript_for_summary(&self) -> String {
+        const MAX: usize = 60_000;
+        let mut out = String::new();
+        for message in self.history.iter().skip(1) {
+            let text = match message {
+                Msg::User(text) => format!("user: {text}"),
+                Msg::Assistant { content, calls } => {
+                    let mut text = format!("assistant: {content}");
+                    if !calls.is_empty() {
+                        text.push_str("\n  tool calls:");
+                        for call in calls {
+                            text.push_str(&format!(
+                                " {}({})",
+                                call.name,
+                                clip_chars(&call.arguments, 300)
+                            ));
+                        }
+                    }
+                    text
+                }
+                Msg::Tool { content, .. } => format!("tool: {}", clip_chars(content, 4_000)),
+            };
+            if out.len() + text.len() > MAX {
+                out.push_str("\n[... older context truncated]");
+                break;
+            }
+            out.push_str(&text);
+            out.push_str("\n\n");
+        }
+        out
     }
 
     fn tool_specs(&self) -> Value {
@@ -150,11 +370,11 @@ impl Chat {
 
     fn exec_tool(&mut self, name: &str, args: &Value, ui: &mut dyn Ui) -> String {
         let Some(index) = self.mcp_tools.iter().position(|t| t.exposed == name) else {
-            return tools::exec(name, args, &self.root, ui);
+            return tools::exec(name, args, &self.root, ui, self.auto_approve);
         };
         let spec = self.mcp_tools[index].clone();
         ui.tool_start(name, &args.to_string());
-        if !ui.ask(&format!("allow MCP tool {name}?")) {
+        if !self.auto_approve && !ui.ask(&format!("allow MCP tool {name}?")) {
             let denied = format!("tool '{name}' denied by user");
             ui.tool_done(name, &denied);
             return denied;
@@ -172,7 +392,10 @@ impl Chat {
         self.history.push(Msg::User(input.to_string()));
         for _ in 0..self.cfg.max_turns {
             let (content, calls, usage) = self.turn(ui)?;
+            self.usage.requests += 1;
             if let Some(usage) = usage {
+                self.usage.prompt += usage.prompt;
+                self.usage.completion += usage.completion;
                 ui.usage(usage.prompt, usage.completion);
             }
             self.history.push(Msg::Assistant {
@@ -208,7 +431,7 @@ impl Chat {
     ) -> anyhow::Result<(String, Vec<Call>, Option<sse::Usage>)> {
         let messages: Vec<Value> = self.history.iter().map(Msg::json).collect();
         let body = json!({
-            "model": self.cfg.model,
+            "model": self.model.clone(),
             "messages": messages,
             "tools": self.tool_specs(),
             "stream": true,
@@ -271,5 +494,32 @@ impl Chat {
             })
             .collect();
         Ok((acc.content, calls, usage))
+    }
+}
+
+fn load_instructions(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
+    let mut texts = Vec::new();
+    let mut names = Vec::new();
+    for name in ["AGENTS.md", "RCODE.md"] {
+        let path = root.join(name);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let text: String = text.chars().take(16_000).collect();
+        if text.trim().is_empty() {
+            continue;
+        }
+        texts.push((name.to_string(), text));
+        names.push(name.to_string());
+    }
+    (texts, names)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max).collect();
+        format!("{cut}…")
     }
 }
