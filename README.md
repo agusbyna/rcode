@@ -11,6 +11,69 @@ $ rcode -p "fix the tests"   # one-shot, prints the answer
 $ rcode -p "..." --yes       # one-shot, tools auto-approved
 ```
 
+## Install
+
+Build from source; there is no Homebrew formula or binary release yet.
+
+macOS:
+
+```bash
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+rustup update stable
+
+brew install gh
+gh auth login          # the repository is private
+gh repo clone agusbyna/rcode
+cd rcode
+cargo install --path . --locked
+```
+
+`rcode` is installed to `~/.cargo/bin`. If the command is not found:
+
+```bash
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
+
+Linux uses the same Rust and Cargo steps; install a C linker first
+(`build-essential` on Debian/Ubuntu). With SSH instead of `gh`:
+
+```bash
+git clone git@github.com:agusbyna/rcode.git
+```
+
+Update and uninstall:
+
+```bash
+git pull
+cargo install --path . --locked --force
+cargo uninstall rcode
+```
+
+Configuration examples:
+
+```bash
+# OpenAI
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+export OPENAI_API_KEY="sk-..."
+export MODEL="gpt-4o-mini"
+
+# OpenRouter
+export OPENAI_BASE_URL="https://openrouter.ai/api/v1"
+export OPENAI_API_KEY="sk-or-..."
+export MODEL="model-name"
+
+# Ollama (local; API key may be empty)
+export OPENAI_BASE_URL="http://localhost:11434/v1"
+export MODEL="llama3.1"
+```
+
+The base URL must include the version segment (`/v1`) because rcode appends
+`/chat/completions`. Put the exports in `~/.zshrc` to keep them across
+sessions. The TUI needs a real terminal; `-p` works without one.
+
 Config:
 
 | Env / flag | Default |
