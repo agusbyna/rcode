@@ -9,6 +9,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 20_000;
@@ -97,8 +99,30 @@ fn bash(command: &str, args: &Value, root: &Path) -> String {
     };
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let stdout_reader = std::thread::spawn(move || read_capped(stdout));
-    let stderr_reader = std::thread::spawn(move || read_capped(stderr));
+    let out_buf = Arc::new(Mutex::new(String::new()));
+    let err_buf = Arc::new(Mutex::new(String::new()));
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    {
+        let buf = Arc::clone(&out_buf);
+        std::thread::spawn(move || {
+            let text = read_capped(stdout);
+            if let Ok(mut slot) = buf.lock() {
+                *slot = text.clone();
+            }
+            let _ = out_tx.send(text);
+        });
+    }
+    {
+        let buf = Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let text = read_capped(stderr);
+            if let Ok(mut slot) = buf.lock() {
+                *slot = text.clone();
+            }
+            let _ = err_tx.send(text);
+        });
+    }
 
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut timed_out = false;
@@ -117,9 +141,11 @@ fn bash(command: &str, args: &Value, root: &Path) -> String {
         std::thread::sleep(Duration::from_millis(20));
     };
 
+    // A killed shell can leave grandchildren holding the pipes open. Never block
+    // on the readers: take whatever they buffered by the deadline instead.
     let mut text = String::new();
-    let out = stdout_reader.join().unwrap_or_default();
-    let err = stderr_reader.join().unwrap_or_default();
+    let out = reader_output(out_rx, &out_buf);
+    let err = reader_output(err_rx, &err_buf);
     if !out.is_empty() {
         text.push_str(&out);
     }
@@ -155,6 +181,13 @@ fn read_capped(mut reader: impl Read) -> String {
         }
     }
     String::from_utf8_lossy(&stored).into_owned()
+}
+
+fn reader_output(rx: mpsc::Receiver<String>, buf: &Arc<Mutex<String>>) -> String {
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(text) => text,
+        Err(_) => buf.lock().map(|guard| (*guard).clone()).unwrap_or_default(),
+    }
 }
 
 fn read(path: &str, args: &Value, root: &Path) -> String {
@@ -354,6 +387,22 @@ mod tests {
         assert!(g.contains("src/lib.rs"), "glob returned: {g:?}");
         let hit = grep(&json!({"pattern":"hello","glob":"*.rs"}), &dir);
         assert!(hit.contains("src/lib.rs:1"), "{hit}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_timeout_returns_without_waiting_for_children() {
+        let dir = tempdir();
+        let start = Instant::now();
+        let out = bash(
+            "sleep 5; echo done",
+            &json!({"timeout": 1}),
+            &dir,
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+        assert!(out.contains("timed out after 1s"), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 

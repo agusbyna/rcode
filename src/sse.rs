@@ -43,14 +43,31 @@ pub struct PartialCall {
     pub args: String,
 }
 
+/// Token counts reported by the provider, when it reports them.
+#[derive(Clone, Copy, Default)]
+pub struct Usage {
+    pub prompt: u64,
+    pub completion: u64,
+}
+
 #[derive(Default)]
 pub struct StreamAcc {
     pub content: String,
     pub calls: BTreeMap<u64, PartialCall>,
+    pub usage: Option<Usage>,
 }
 
 /// Folds one `choices[0].delta` chunk into the accumulator.
 pub fn ingest(acc: &mut StreamAcc, chunk: &Value) {
+    if let Some(usage) = chunk.get("usage") {
+        acc.usage = Some(Usage {
+            prompt: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            completion: usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        });
+    }
     let Some(delta) = chunk
         .get("choices")
         .and_then(Value::as_array)
@@ -118,5 +135,17 @@ mod tests {
         assert_eq!(call.name, "bash");
         assert_eq!(call.args, r#"{"command":"ls"}"#);
         assert!(serde_json::from_str::<Value>(&call.args).is_ok());
+    }
+
+    #[test]
+    fn reads_usage_when_reported() {
+        let chunk: Value = serde_json::from_str(
+            r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34}}"#,
+        )
+        .unwrap();
+        let mut acc = StreamAcc::default();
+        ingest(&mut acc, &chunk);
+        let usage = acc.usage.expect("usage parsed");
+        assert_eq!((usage.prompt, usage.completion), (12, 34));
     }
 }

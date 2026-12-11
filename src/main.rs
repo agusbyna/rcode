@@ -19,11 +19,15 @@ OPTIONS:
   -y, --yes              approve mutating tools without asking (one-shot only)
       --model <MODEL>    default: $MODEL or gpt-4o-mini
       --base-url <URL>   default: $OPENAI_BASE_URL or https://api.openai.com/v1
-      --max-turns <N>    tool rounds per request, default 40
+      --max-turns <N>    tool rounds per request, default 40 (min 1)
+  -V, --version          print version
   -h, --help
 
 ENV:
   OPENAI_API_KEY, OPENAI_BASE_URL, MODEL
+
+TUI:
+  /help, /clear, /quit; PgUp/PgDn or the wheel scroll; Ctrl-C quits.
 
 Works with any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio, vLLM).
 ";
@@ -50,6 +54,10 @@ fn run() -> anyhow::Result<()> {
                 print!("{HELP}");
                 return Ok(());
             }
+            "-V" | "--version" => {
+                println!("rcode {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "-y" | "--yes" => yes = true,
             "-p" | "--print" => {
                 prompt = Some(args.next().ok_or_else(|| anyhow::anyhow!("-p needs a prompt"))?)
@@ -66,6 +74,10 @@ fn run() -> anyhow::Result<()> {
             }
             other => anyhow::bail!("unknown argument '{other}' (try --help)"),
         }
+    }
+
+    if max_turns == 0 {
+        anyhow::bail!("--max-turns must be at least 1");
     }
 
     let cfg = Config {

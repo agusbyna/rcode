@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end checks against a mock OpenAI-compatible SSE provider.
 
-Covers: headless approval, denial feedback, bash timeout, MCP tool call,
-and the TUI render/approval flow over a real PTY.
+Covers: --version, --max-turns validation, headless approval, denial feedback,
+bash timeout, MCP tool call, and the TUI help/approval flow over a real PTY.
 
 Usage: python3 tests/e2e.py [path-to-rcode]
 """
@@ -141,6 +141,8 @@ def run_tui(workdir, port):
 
     pump(1.0)
     saw_note = wait_for("mcpecho:1tool(s)", 3)
+    os.write(master, b"/help\r")
+    helped = wait_for("commands:", 5)
     os.write(master, b"tulis proof.txt\r")
     asserted = wait_for("allowwrite?", 10)
     os.write(master, b"y")
@@ -148,13 +150,23 @@ def run_tui(workdir, port):
     os.write(master, b"\x03")
     pump(0.5)
     code = proc.wait(timeout=5)
-    return asserted, wrote, code, saw_note
+    return asserted, helped, wrote, code, saw_note
 
 
 def main():
     failures = []
     with tempfile.TemporaryDirectory(prefix="rcode-e2e-") as base:
         proof = os.path.join(base, "proof.txt")
+
+        out = subprocess.run([BIN, "--version"], cwd=base, capture_output=True,
+                             text=True, timeout=10)
+        if out.returncode != 0 or not out.stdout.startswith("rcode "):
+            failures.append(f"version: rc={out.returncode} out={out.stdout!r}")
+
+        out = subprocess.run([BIN, "--max-turns", "0", "-p", "go"], cwd=base,
+                             env=env_for(1), capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 or "at least 1" not in out.stderr:
+            failures.append(f"max-turns: rc={out.returncode} err={out.stderr!r}")
 
         out, state, _ = case("write", base, yes=True)
         if out.returncode != 0 or "Selesai" not in out.stdout:
@@ -234,9 +246,11 @@ def main():
             }}}, fh)
         srv, port = make_server(State(), "write")
         try:
-            asserted, wrote, code, saw_note = run_tui(base, port)
+            asserted, helped, wrote, code, saw_note = run_tui(base, port)
             if not asserted:
                 failures.append("tui: approval prompt not rendered")
+            if not helped:
+                failures.append("tui: /help not rendered")
             if not wrote:
                 failures.append("tui: answer not rendered")
             if code != 0:
@@ -253,7 +267,7 @@ def main():
         for f in failures:
             print(" -", f)
         return 1
-    print("PASS: approve, deny, bash timeout, mcp call, mcp call/init timeout, tui approve")
+    print("PASS: version, max-turns, approve, deny, bash timeout, mcp call, mcp call/init timeout, tui help/approve")
     return 0
 
 

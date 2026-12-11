@@ -1,7 +1,10 @@
 //! TUI: transcript + input, agent runs on a worker thread and asks for approval.
 
 use crate::agent::{Chat, Config, Ui};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -10,11 +13,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub enum Ev {
     Token(String),
@@ -22,11 +27,13 @@ pub enum Ev {
     ToolDone(String, String),
     Ask(String, Sender<bool>),
     Notice(String),
+    Usage(u64, u64),
     Done(Result<(), String>),
 }
 
 pub enum In {
     Submit(String),
+    Clear,
 }
 
 struct TuiUi {
@@ -50,12 +57,20 @@ impl Ui for TuiUi {
         }
         reply_rx.recv().unwrap_or(false)
     }
+    fn usage(&mut self, prompt: u64, completion: u64) {
+        let _ = self.tx.send(Ev::Usage(prompt, completion));
+    }
 }
 
 struct App {
-    transcript: String,
-    input: String,
+    transcript: Vec<Line<'static>>,
+    input: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    hist_index: usize,
+    draft: Vec<char>,
     busy: bool,
+    started: Option<Instant>,
     confirm: Option<(String, Sender<bool>)>,
     follow: bool,
     scroll: u16,
@@ -63,49 +78,397 @@ struct App {
     view_height: usize,
     model: String,
     base_url: String,
+    tokens_in: u64,
+    tokens_out: u64,
 }
 
 impl App {
-    fn push(&mut self, text: &str) {
-        self.transcript.push_str(text);
-        self.follow = true;
+    fn new(cfg: &Config) -> Self {
+        let mut app = Self {
+            transcript: Vec::new(),
+            input: Vec::new(),
+            cursor: 0,
+            history: Vec::new(),
+            hist_index: 0,
+            draft: Vec::new(),
+            busy: false,
+            started: None,
+            confirm: None,
+            follow: true,
+            scroll: 0,
+            total_lines: 0,
+            view_height: 10,
+            model: cfg.model.clone(),
+            base_url: cfg.base_url.clone(),
+            tokens_in: 0,
+            tokens_out: 0,
+        };
+        app.welcome();
+        app
+    }
+
+    fn welcome(&mut self) {
+        self.transcript.push(Line::from(Span::styled(
+            "rcode — terminal coding agent",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        self.transcript.push(Line::from(Span::styled(
+            "Type a task, Enter to send. /help for commands.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    fn line(&mut self, line: Line<'static>) {
+        self.transcript.push(line);
+    }
+
+    fn blank(&mut self) {
+        let needs_blank = match self.transcript.last() {
+            Some(line) => !line.spans.is_empty(),
+            None => true,
+        };
+        if needs_blank {
+            self.transcript.push(Line::from(""));
+        }
+    }
+
+    /// Appends streamed text, keeping newlines as real transcript lines.
+    fn text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.transcript.push(Line::from(""));
+            }
+            let part = part.strip_suffix('\r').unwrap_or(part);
+            if self.transcript.is_empty() {
+                self.transcript.push(Line::from(part.to_string()));
+            } else if let Some(line) = self.transcript.last_mut() {
+                line.spans.push(Span::raw(part.to_string()));
+            }
+        }
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.line(Line::from(Span::styled(
+            format!("[mcp] {text}"),
+            Style::default().fg(Color::Magenta),
+        )));
+    }
+
+    fn error(&mut self, text: &str) {
+        self.line(Line::from(Span::styled(
+            format!("[error] {text}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    fn warn(&mut self, text: &str) {
+        self.line(Line::from(Span::styled(
+            text.to_string(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    fn user(&mut self, text: &str) {
+        for part in text.lines() {
+            self.line(Line::from(Span::styled(
+                format!("› {part}"),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+        }
     }
 
     fn max_scroll(&self) -> u16 {
-        self.total_lines.saturating_sub(self.view_height).min(u16::MAX as usize) as u16
+        self.total_lines
+            .saturating_sub(self.view_height)
+            .min(u16::MAX as usize) as u16
+    }
+
+    fn page(&self) -> u16 {
+        self.view_height.max(1).min(u16::MAX as usize) as u16
+    }
+
+    fn scroll_up(&mut self, lines: u16) {
+        if self.max_scroll() == 0 {
+            self.follow = true;
+            self.scroll = 0;
+            return;
+        }
+        self.follow = false;
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    fn scroll_down(&mut self, lines: u16) {
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll());
+        if self.scroll >= self.max_scroll() {
+            self.follow = true;
+        }
+    }
+
+    fn bottom(&mut self) {
+        self.follow = true;
+        self.scroll = self.max_scroll();
+    }
+
+    fn top(&mut self) {
+        self.follow = false;
+        self.scroll = 0;
+    }
+
+    fn insert(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.input.len() {
+            self.input.remove(self.cursor);
+        }
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        if self.hist_index == self.history.len() {
+            self.draft = self.input.clone();
+        }
+        if self.hist_index > 0 {
+            self.hist_index -= 1;
+        }
+        self.input = self.history[self.hist_index].chars().collect();
+        self.cursor = self.input.len();
+    }
+
+    fn history_next(&mut self) {
+        if self.hist_index >= self.history.len() {
+            return;
+        }
+        self.hist_index += 1;
+        self.input = if self.hist_index == self.history.len() {
+            self.draft.clone()
+        } else {
+            self.history[self.hist_index].chars().collect()
+        };
+        self.cursor = self.input.len();
+    }
+
+    /// Returns false when the UI should quit.
+    fn submit(&mut self, in_tx: &Sender<In>) -> bool {
+        let text: String = self.input.iter().copied().collect();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.clear_input();
+            return true;
+        }
+        self.clear_input();
+        self.hist_index = self.history.len();
+        self.draft.clear();
+        if self
+            .history
+            .last()
+            .map_or(true, |last| last.as_str() != trimmed.as_str())
+        {
+            self.history.push(trimmed.clone());
+        }
+        self.hist_index = self.history.len();
+        if let Some(command) = trimmed.strip_prefix('/') {
+            return self.command(command.trim(), in_tx);
+        }
+        self.blank();
+        self.user(&trimmed);
+        self.blank();
+        self.busy = true;
+        self.started = Some(Instant::now());
+        if in_tx.send(In::Submit(trimmed)).is_err() {
+            self.busy = false;
+            self.started = None;
+            return false;
+        }
+        true
+    }
+
+    fn command(&mut self, command: &str, in_tx: &Sender<In>) -> bool {
+        match command {
+            "help" => {
+                self.blank();
+                self.line(Line::from(Span::styled(
+                    "commands: /help, /clear, /quit",
+                    Style::default().fg(Color::Cyan),
+                )));
+                self.line(Line::from(Span::styled(
+                    "keys: Enter send · Up/Down history · PgUp/PgDn or wheel scroll · Ctrl-End follow · Esc clear",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                true
+            }
+            "clear" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /clear");
+                } else {
+                    self.transcript.clear();
+                    self.welcome();
+                    self.history.clear();
+                    self.hist_index = 0;
+                    self.draft.clear();
+                    self.tokens_in = 0;
+                    self.tokens_out = 0;
+                    self.follow = true;
+                    self.scroll = 0;
+                    let _ = in_tx.send(In::Clear);
+                }
+                true
+            }
+            "quit" | "exit" => false,
+            other => {
+                self.blank();
+                self.line(Line::from(Span::styled(
+                    format!("unknown command '/{other}' (try /help)"),
+                    Style::default().fg(Color::Yellow),
+                )));
+                true
+            }
+        }
+    }
+
+    /// Returns false when the UI should quit.
+    fn handle_key(&mut self, key: KeyEvent, in_tx: &Sender<In>) -> bool {
+        match key.code {
+            KeyCode::Enter if !self.busy && !self.input.is_empty() => self.submit(in_tx),
+            KeyCode::Enter => true,
+            KeyCode::Backspace => {
+                self.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+                true
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(self.input.len());
+                true
+            }
+            KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.top();
+                true
+            }
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.bottom();
+                true
+            }
+            KeyCode::Home => {
+                self.cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                self.cursor = self.input.len();
+                true
+            }
+            KeyCode::Up => {
+                self.history_prev();
+                true
+            }
+            KeyCode::Down => {
+                self.history_next();
+                true
+            }
+            KeyCode::PageUp => {
+                let page = self.page();
+                self.scroll_up(page);
+                true
+            }
+            KeyCode::PageDown => {
+                let page = self.page();
+                self.scroll_down(page);
+                true
+            }
+            KeyCode::Esc => {
+                self.clear_input();
+                true
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.insert(c);
+                true
+            }
+            _ => true,
+        }
     }
 
     fn drain(&mut self, rx: &Receiver<Ev>) -> bool {
         let mut changed = false;
-        for ev in rx.try_iter() {
+        for event in rx.try_iter() {
             changed = true;
-            match ev {
-                Ev::Token(t) => self.push(&t),
+            match event {
+                Ev::Token(text) => self.text(&text),
                 Ev::ToolStart(name, args) => {
-                    self.push(&format!("\n\n▸ {name} {}", clip(&args, 160)));
+                    self.blank();
+                    self.line(Line::from(vec![
+                        Span::styled("▸ ", Style::default().fg(Color::Yellow)),
+                        Span::styled(name, Style::default().add_modifier(Modifier::BOLD)),
+                        Span::raw(" "),
+                        Span::styled(clip(&args, 160), Style::default().fg(Color::DarkGray)),
+                    ]));
                 }
-                Ev::ToolDone(name, out) => {
-                    let first = out.lines().next().unwrap_or("");
-                    let lines = out.lines().count();
-                    let more = if lines > 1 {
-                        format!(" (+{} lines)", lines - 1)
+                Ev::ToolDone(name, output) => {
+                    let first = output.lines().next().unwrap_or("");
+                    let extra = output.lines().count().saturating_sub(1);
+                    let more = if extra > 0 {
+                        format!(" (+{extra} lines)")
                     } else {
                         String::new()
                     };
-                    self.push(&format!("\n  ↳ {name}: {}{more}\n", clip(first, 200)));
+                    self.line(Line::from(vec![
+                        Span::raw("  ↳ "),
+                        Span::styled(name, Style::default().fg(Color::Green)),
+                        Span::raw(": "),
+                        Span::raw(clip(first, 200)),
+                        Span::styled(more, Style::default().fg(Color::DarkGray)),
+                    ]));
+                    self.blank();
                 }
                 Ev::Ask(question, reply) => {
-                    self.push(&format!("\n\n? {question}\n"));
+                    self.blank();
+                    self.line(Line::from(Span::styled(
+                        format!("? {question}"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
                     self.confirm = Some((question, reply));
                 }
-                Ev::Notice(text) => {
-                    self.push(&format!("\n[mcp] {text}\n"));
+                Ev::Notice(text) => self.notice(&text),
+                Ev::Usage(prompt, completion) => {
+                    self.tokens_in += prompt;
+                    self.tokens_out += completion;
                 }
                 Ev::Done(result) => {
                     self.busy = false;
+                    self.started = None;
                     match result {
-                        Ok(()) => self.push("\n"),
-                        Err(e) => self.push(&format!("\n[error] {e}\n")),
+                        Ok(()) => self.blank(),
+                        Err(error) => {
+                            self.blank();
+                            self.error(&error);
+                        }
                     }
                 }
             }
@@ -123,6 +486,16 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+fn tokens(count: u64) -> String {
+    if count < 1_000 {
+        count.to_string()
+    } else if count < 1_000_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        format!("{:.1}m", count as f64 / 1_000_000.0)
+    }
+}
+
 pub fn run(cfg: Config) -> anyhow::Result<()> {
     let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
     let (in_tx, in_rx) = mpsc::channel::<In>();
@@ -133,35 +506,31 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
         for note in chat.notes() {
             let _ = ui.tx.send(Ev::Notice(note.clone()));
         }
-        while let Ok(In::Submit(text)) = in_rx.recv() {
-            let result = chat.send(&text, &mut ui).map_err(|e| e.to_string());
-            let _ = ui.tx.send(Ev::Done(result));
+        while let Ok(message) = in_rx.recv() {
+            match message {
+                In::Submit(text) => {
+                    let result = chat.send(&text, &mut ui).map_err(|e| e.to_string());
+                    let _ = ui.tx.send(Ev::Done(result));
+                }
+                In::Clear => chat.clear(),
+            }
         }
     });
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
-    let mut app = App {
-        transcript: format!(
-            "Type a task, Enter to send. Ctrl-C quits.\n"
-        ),
-        input: String::new(),
-        busy: false,
-        confirm: None,
-        follow: true,
-        scroll: 0,
-        total_lines: 0,
-        view_height: 10,
-        model: cfg.model.clone(),
-        base_url: cfg.base_url.clone(),
-    };
-
+    let mut app = App::new(&cfg);
     let result = event_loop(&mut terminal, &mut app, &ev_rx, &in_tx);
+
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     result
 }
@@ -173,103 +542,256 @@ fn event_loop(
     in_tx: &Sender<In>,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
+    let mut tick = Instant::now();
     loop {
         if app.drain(ev_rx) {
             dirty = true;
         }
+        if app.busy && tick.elapsed() >= Duration::from_millis(100) {
+            tick = Instant::now();
+            dirty = true;
+        }
         if dirty {
-            terminal.draw(|f| draw(f, app))?;
+            terminal.draw(|frame| draw(frame, app))?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
+        if !event::poll(Duration::from_millis(50))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
                 dirty = true;
-                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
                     return Ok(());
                 }
-                if let Some((_, reply)) = app.confirm.take() {
-                    let allow = matches!(key.code, KeyCode::Char('y' | 'Y'));
-                    let _ = reply.send(allow);
-                    app.busy = true;
+                if app.confirm.is_some() {
+                    let decision = match key.code {
+                        KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(true),
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
+                        _ => None,
+                    };
+                    if let Some(allow) = decision {
+                        if let Some((_, reply)) = app.confirm.take() {
+                            let _ = reply.send(allow);
+                            app.busy = true;
+                        }
+                    }
                     continue;
                 }
-                match key.code {
-                    KeyCode::Enter if !app.busy && !app.input.trim().is_empty() => {
-                        let text = std::mem::take(&mut app.input);
-                        app.push(&format!("\n\n› {}\n", text.trim()));
-                        app.busy = true;
-                        if in_tx.send(In::Submit(text)).is_err() {
-                            app.busy = false;
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        app.input.pop();
-                    }
-                    KeyCode::Char(c) => app.input.push(c),
-                    KeyCode::PageUp => {
-                        app.follow = false;
-                        app.scroll = app.scroll.saturating_sub(app.view_height as u16);
-                    }
-                    KeyCode::PageDown => {
-                        app.scroll = app.scroll.saturating_add(app.view_height as u16);
-                        if app.scroll >= app.max_scroll() {
-                            app.follow = true;
-                        }
-                    }
-                    _ => {}
+                if !app.handle_key(key, in_tx) {
+                    return Ok(());
                 }
             }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    dirty = true;
+                    let lines = (app.page() / 2).max(1);
+                    app.scroll_up(lines);
+                }
+                MouseEventKind::ScrollDown => {
+                    dirty = true;
+                    let lines = (app.page() / 2).max(1);
+                    app.scroll_down(lines);
+                }
+                _ => {}
+            },
+            Event::Resize(_, _) => dirty = true,
+            _ => {}
         }
     }
 }
 
-fn draw(f: &mut ratatui::Frame, app: &mut App) {
+fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let [header, chat_area, input_area, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .areas(f.area());
+    .areas(frame.area());
 
-    let header_text = Line::from(format!(
-        " rcode  ·  {}  ·  {}",
-        app.model, app.base_url
-    ))
-    .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-    f.render_widget(Paragraph::new(header_text), header);
+    let mut header_text = format!(" rcode  ·  {}  ·  {}", app.model, app.base_url);
+    if app.tokens_in + app.tokens_out > 0 {
+        header_text.push_str(&format!(
+            "  ·  ↑{} ↓{}",
+            tokens(app.tokens_in),
+            tokens(app.tokens_out)
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(header_text).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        header,
+    );
 
-    let para = Paragraph::new(app.transcript.as_str())
-        .wrap(Wrap { trim: false })
-        .scroll((app.scroll, 0));
+    let para = Paragraph::new(app.transcript.clone()).wrap(Wrap { trim: false });
     app.total_lines = para.line_count(chat_area.width) as usize;
     app.view_height = chat_area.height as usize;
     if app.follow {
         app.scroll = app.max_scroll();
     }
-    f.render_widget(Paragraph::new(app.transcript.as_str()).wrap(Wrap { trim: false }).scroll((app.scroll, 0)), chat_area);
+    app.scroll = app.scroll.min(app.max_scroll());
+    frame.render_widget(para.scroll((app.scroll, 0)), chat_area);
 
-    let input = Paragraph::new(format!("› {}", app.input)).style(Style::default().fg(Color::White));
-    f.render_widget(input, input_area);
-    if !app.busy && app.confirm.is_none() {
-        let x = input_area.x + 2 + app.input.chars().count().min(u16::MAX as usize) as u16;
-        f.set_cursor_position((x.min(input_area.right().saturating_sub(1)), input_area.y));
+    let prompt = "› ";
+    let prompt_width = prompt.chars().count() as u16;
+    let available = input_area
+        .width
+        .saturating_sub(prompt_width)
+        .max(1) as usize;
+    let start = app
+        .cursor
+        .saturating_sub(available.saturating_sub(1))
+        .min(app.input.len().saturating_sub(available));
+    let visible: String = app
+        .input
+        .iter()
+        .skip(start)
+        .take(available)
+        .copied()
+        .collect();
+    let input_line = Line::from(vec![
+        Span::styled(prompt, Style::default().fg(Color::Cyan)),
+        Span::raw(visible),
+    ]);
+    frame.render_widget(Paragraph::new(input_line), input_area);
+
+    if app.confirm.is_none() {
+        let offset = app.cursor.saturating_sub(start) as u16;
+        let x = input_area
+            .x
+            .saturating_add(prompt_width)
+            .saturating_add(offset)
+            .min(input_area.right().saturating_sub(1));
+        frame.set_cursor_position((x, input_area.y));
     }
 
-    let footer_text = if let Some((question, _)) = &app.confirm {
-        format!(" {question}  [y] allow  [n] deny")
+    let (footer_text, footer_style) = if let Some((question, _)) = &app.confirm {
+        (
+            format!(" {question}  [y] allow  [n] deny"),
+            Style::default().fg(Color::Yellow),
+        )
     } else if app.busy {
-        " working… (Ctrl-C quits)".to_string()
+        let elapsed = app.started.map_or(0, |start| start.elapsed().as_secs());
+        let spin = app
+            .started
+            .map_or(0, |start| start.elapsed().as_millis() / 100) as usize
+            % SPINNER.len();
+        let hint = if app.follow {
+            "PgUp/PgDn or wheel scroll"
+        } else {
+            "Ctrl-End to follow"
+        };
+        (
+            format!(
+                " {} working… {elapsed}s  ·  {hint}  ·  Ctrl-C quit",
+                SPINNER[spin]
+            ),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if !app.follow {
+        (
+            " PgDn or Ctrl-End to follow  ·  /help  ·  Ctrl-C quit".to_string(),
+            Style::default().fg(Color::DarkGray),
+        )
     } else {
-        " Enter send  ·  PgUp/PgDn scroll  ·  Ctrl-C quit".to_string()
+        (
+            " Enter send  ·  /help  ·  PgUp/PgDn or wheel scroll  ·  Ctrl-C quit".to_string(),
+            Style::default().fg(Color::DarkGray),
+        )
     };
-    let style = if app.confirm.is_some() {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    f.render_widget(Paragraph::new(footer_text).style(style), footer);
+    frame.render_widget(Paragraph::new(footer_text).style(footer_style), footer);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(&Config {
+            model: "mock".into(),
+            base_url: "http://127.0.0.1/v1".into(),
+            api_key: String::new(),
+            max_turns: 4,
+        })
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        app.input = text.chars().collect();
+        app.cursor = app.input.len();
+    }
+
+    #[test]
+    fn scrolling_stops_and_resumes_follow() {
+        let mut app = app();
+        app.total_lines = 100;
+        app.view_height = 10;
+        app.scroll = app.max_scroll();
+        assert!(app.follow);
+        app.scroll_up(5);
+        assert!(!app.follow);
+        assert_eq!(app.scroll, 85);
+        app.scroll_down(100);
+        assert!(app.follow);
+        assert_eq!(app.scroll, 90);
+    }
+
+    #[test]
+    fn recalls_previous_inputs() {
+        let mut app = app();
+        let (tx, _rx) = mpsc::channel();
+        for text in ["one", "two"] {
+            typed(&mut app, text);
+            assert!(app.submit(&tx));
+        }
+        app.history_prev();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "two");
+        app.history_prev();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "one");
+        app.history_next();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "two");
+        app.history_next();
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn help_is_local_and_clear_reaches_the_agent() {
+        let mut app = app();
+        let (tx, rx) = mpsc::channel();
+        typed(&mut app, "/help");
+        assert!(app.submit(&tx));
+        assert!(rx.try_recv().is_err());
+        assert!(app
+            .transcript
+            .iter()
+            .any(|line| line
+                .spans
+                .iter()
+                .any(|span| span.content.contains("commands:"))));
+
+        typed(&mut app, "/clear");
+        assert!(app.submit(&tx));
+        assert!(matches!(rx.try_recv(), Ok(In::Clear)));
+        assert!(app.history.is_empty());
+        assert_eq!(app.tokens_in, 0);
+    }
+
+    #[test]
+    fn editing_moves_the_cursor() {
+        let mut app = app();
+        typed(&mut app, "abc");
+        app.backspace();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "ab");
+        app.cursor = 0;
+        app.insert('x');
+        assert_eq!(app.input.iter().copied().collect::<String>(), "xab");
+        app.delete();
+        assert_eq!(app.input.iter().copied().collect::<String>(), "xb");
+    }
 }

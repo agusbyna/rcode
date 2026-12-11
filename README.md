@@ -18,16 +18,32 @@ Config:
 | `OPENAI_BASE_URL` / `--base-url` | `https://api.openai.com/v1` |
 | `OPENAI_API_KEY` | empty (fine for local servers) |
 | `MODEL` / `--model` | `gpt-4o-mini` |
-| `--max-turns` | 40 tool rounds per request |
+| `--max-turns` | 40 tool rounds per request (min 1) |
+
+`--version` prints the build.
 
 Tools: `bash`, `read`, `write`, `edit`, `glob`, `grep`.
 
 - `bash` takes an optional `timeout` in seconds (default 120, clamped 1–600).
   Output is drained on separate threads, capped at 64 KiB, then clipped to 20 KiB.
-  A killed command reports `[timed out after Ns]`.
-- Mutating tools (`bash`, `write`, `edit`) ask for approval in the TUI;
-  `-p` denies them unless `--yes` is passed.
-- History lives for the session; Ctrl-C quits.
+  A killed command reports `[timed out after Ns]` at the deadline even when its
+  children keep the pipes open.
+- Mutating tools (`bash`, `write`, `edit`) ask for approval in the TUI (`y` allows,
+  `n`/Esc denies); `-p` denies them unless `--yes` is passed.
+- History lives for the session; `/clear` forgets it and Ctrl-C quits.
+
+TUI:
+
+- `Enter` sends; `Up`/`Down` recall previous inputs; `Left`/`Right`, `Home`/`End`,
+  `Backspace`/`Delete` edit the line; `Esc` clears it. `Ctrl-Home`/`Ctrl-End` jump
+  to the top/bottom of the transcript.
+- `PgUp`/`PgDn` and the mouse wheel scroll the transcript; scrolling up stops
+  auto-follow, and `Ctrl-End` (or scrolling back to the bottom) follows again.
+- Mouse capture is on; hold Shift while selecting text in most terminals.
+- The header shows the model, endpoint and cumulative token usage when the provider
+  reports it (`stream_options.include_usage`); a spinner and elapsed time show
+  while a request runs.
+- Commands: `/help`, `/clear` (forget the conversation), `/quit`.
 
 ## MCP
 
@@ -59,13 +75,13 @@ note during initialize).
 ## Verify
 
 ```
-cargo test                    # SSE parsing, edit uniqueness, glob/grep, schemas
-python3 tests/e2e.py          # approve, deny, bash timeout, MCP call, TUI approval
+cargo test                    # SSE parsing + usage, edit uniqueness, glob/grep, schemas
+python3 tests/e2e.py          # version, max-turns, approve/deny, bash timeout, MCP, TUI
 ```
 
 `tests/e2e.py` starts a mock SSE provider plus a mock MCP server, asserts the model
 sees tool results and denials, checks `sleep 5` is killed at 1 s, and drives the TUI
-through a real PTY.
+through a real PTY (`/help`, approval, startup note).
 
 ## Limits (deliberately out of scope)
 

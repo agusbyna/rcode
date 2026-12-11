@@ -6,6 +6,7 @@ use crate::tools;
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub trait Ui {
     fn token(&mut self, text: &str);
@@ -13,6 +14,10 @@ pub trait Ui {
     fn tool_done(&mut self, name: &str, output: &str);
     /// Blocking confirmation for mutating tools.
     fn ask(&mut self, question: &str) -> bool;
+    /// Token usage from one provider request, when the provider reports it.
+    fn usage(&mut self, prompt: u64, completion: u64) {
+        let _ = (prompt, completion);
+    }
 }
 
 pub struct Headless {
@@ -101,11 +106,17 @@ impl Chat {
             root.display()
         );
         let (mcp, mcp_tools, notes) = mcp::start_all(&root);
+        // Long streamed replies outlive reqwest's 30s default; only cap connecting.
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(None::<Duration>)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
             cfg,
             root,
             history: vec![Msg::User(system)],
-            client: reqwest::blocking::Client::new(),
+            client,
             mcp,
             mcp_tools,
             notes,
@@ -115,6 +126,11 @@ impl Chat {
     /// Startup diagnostics (MCP servers, config errors); show them once.
     pub fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// Drop the conversation, keeping the system prompt.
+    pub fn clear(&mut self) {
+        self.history.truncate(1);
     }
 
     fn tool_specs(&self) -> Value {
@@ -155,7 +171,10 @@ impl Chat {
     pub fn send(&mut self, input: &str, ui: &mut dyn Ui) -> anyhow::Result<()> {
         self.history.push(Msg::User(input.to_string()));
         for _ in 0..self.cfg.max_turns {
-            let (content, calls) = self.turn(ui)?;
+            let (content, calls, usage) = self.turn(ui)?;
+            if let Some(usage) = usage {
+                ui.usage(usage.prompt, usage.completion);
+            }
             self.history.push(Msg::Assistant {
                 content: content.clone(),
                 calls: calls.clone(),
@@ -183,13 +202,17 @@ impl Chat {
         anyhow::bail!("stopped after {} turns without a final answer", self.cfg.max_turns)
     }
 
-    fn turn(&mut self, ui: &mut dyn Ui) -> anyhow::Result<(String, Vec<Call>)> {
+    fn turn(
+        &mut self,
+        ui: &mut dyn Ui,
+    ) -> anyhow::Result<(String, Vec<Call>, Option<sse::Usage>)> {
         let messages: Vec<Value> = self.history.iter().map(Msg::json).collect();
         let body = json!({
             "model": self.cfg.model,
             "messages": messages,
             "tools": self.tool_specs(),
-            "stream": true
+            "stream": true,
+            "stream_options": {"include_usage": true}
         });
         let url = format!(
             "{}/chat/completions",
@@ -237,6 +260,7 @@ impl Chat {
             anyhow::bail!("stream error: {err}");
         }
 
+        let usage = acc.usage;
         let calls = acc
             .calls
             .into_iter()
@@ -246,6 +270,6 @@ impl Chat {
                 arguments: c.args,
             })
             .collect();
-        Ok((acc.content, calls))
+        Ok((acc.content, calls, usage))
     }
 }
