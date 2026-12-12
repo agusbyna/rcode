@@ -81,8 +81,10 @@ Config:
 | `OPENAI_BASE_URL` / `--base-url` | `https://api.openai.com/v1` |
 | `OPENAI_API_KEY` | empty (fine for local servers) |
 | `MODEL` / `--model` | `gpt-4o-mini` |
+| `FALLBACK_MODELS` / `--fallback-models` | none; comma-separated models to switch to, in order, when the active model hits a rate/quota limit (429/402), a transient provider 5xx, or a context-length error. The same turn is retried on the next model and the switch sticks for the session; `/model` restarts the chain. A stream that already emitted text is never retried, to avoid duplicated output |
 | `--max-turns` | 40 tool rounds per request (min 1) |
 | `--context-tokens` / `RCODE_CONTEXT_TOKENS` | off; auto-compact when the last prompt reaches 75% of this window |
+| `--transient-retries` / `RCODE_TRANSIENT_RETRIES` | 4; in-place retries (800 ms doubling to 4 s) when the provider reports transient overload, before switching to a fallback model. Quota/rate-limit walls skip straight to the fallback chain |
 
 `--version` prints the build.
 
@@ -126,6 +128,8 @@ The first word after `/` is the name; the rest becomes its arguments.
 | `/cost` (`/tokens`) | Show cumulative input/output tokens and request count |
 | `/model` | Show the active model |
 | `/model <name>` | Use that model for the next turn |
+| `/models` | List the provider's model catalog (`GET /models`), numbered, active marked |
+| `/models <number\|name>` | Switch to that catalog model |
 | `/model default` | Return to the startup model |
 | `/compact [focus]` | Summarize the conversation and replace the history |
 | `/permissions` | Show the approval mode |
@@ -178,8 +182,8 @@ note during initialize).
 ## Verify
 
 ```
-cargo test                    # SSE parsing + usage, edit uniqueness, glob/grep, schemas
-python3 tests/e2e.py          # version, max-turns, approve/deny, bash timeout, MCP, TUI
+cargo test                    # SSE parsing + usage, edit uniqueness, glob/grep, schemas, fallback
+python3 tests/e2e.py          # version, max-turns, approve/deny, bash timeout, fallback, MCP, TUI
 ```
 
 `tests/e2e.py` starts a mock SSE provider plus a mock MCP server, asserts the model

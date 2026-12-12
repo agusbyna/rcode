@@ -2,7 +2,9 @@
 """End-to-end checks against a mock OpenAI-compatible SSE provider.
 
 Covers: --version, --max-turns validation, headless approval, denial feedback,
-bash timeout, MCP tool call, and the TUI help/approval flow over a real PTY.
+bash timeout, MCP tool call, model fallback on 429, transient overload
+retry, and the TUI
+help/approval flow over a real PTY.
 
 Usage: python3 tests/e2e.py [path-to-rcode]
 """
@@ -33,6 +35,8 @@ def chunk(delta, finish=None):
 class State:
     def __init__(self):
         self.tool_msgs = []
+        self.models = []
+        self.requests = 0
 
 
 def tool_call(name, args, call_id="call_1"):
@@ -50,6 +54,25 @@ def make_server(state, mode):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             tool_msgs = [m["content"] for m in body["messages"] if m["role"] == "tool"]
             state.tool_msgs.append(tool_msgs)
+            state.models.append(body.get("model"))
+            state.requests += 1
+            if mode == "transient" and state.requests <= 2:
+                payload = json.dumps({"error": {"message":
+                    "The inference service is overloaded, try again later"}}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if mode == "fallback" and body.get("model") == "mock":
+                payload = json.dumps({"error": {"message": "rate limit exceeded"}}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -59,6 +82,7 @@ def make_server(state, mode):
                     text = "denied seen"
                 else:
                     text = {
+                        "fallback": "fallback answered",
                         "write": "Selesai. File tertulis.",
                         "bash": "done: " + tool_msgs[-1],
                         "mcp": "got: " + tool_msgs[-1],
@@ -66,6 +90,9 @@ def make_server(state, mode):
                     }[mode]
                 for part in [text[i:i + 7] for i in range(0, len(text), 7)]:
                     self.wfile.write(chunk({"content": part}).encode())
+                self.wfile.write(chunk({}, "stop").encode())
+            elif mode in ("fallback", "transient"):
+                self.wfile.write(chunk({"content": "fallback answered"}).encode())
                 self.wfile.write(chunk({}, "stop").encode())
             elif mode == "bash":
                 self.wfile.write(chunk({"tool_calls": [tool_call(
@@ -95,13 +122,15 @@ def env_for(port):
                 OPENAI_BASE_URL=f"http://127.0.0.1:{port}/v1", MODEL="mock")
 
 
-def case(mode, workdir, prompt="go", yes=True):
+def case(mode, workdir, prompt="go", yes=True, extra_env=None):
     state = State()
     srv, port = make_server(state, mode)
     try:
         args = [BIN, "-p", prompt] + (["--yes"] if yes else [])
         start = time.time()
-        out = subprocess.run(args, cwd=workdir, env=env_for(port),
+        env = env_for(port)
+        env.update(extra_env or {})
+        out = subprocess.run(args, cwd=workdir, env=env,
                              capture_output=True, text=True, timeout=30)
         return out, state, time.time() - start
     finally:
@@ -193,6 +222,23 @@ def main():
         if "done:" not in out.stdout:
             failures.append(f"timeout: stdout={out.stdout!r}")
 
+        out, state, _ = case("fallback", base, yes=True,
+                             extra_env={"FALLBACK_MODELS": "mock-fallback"})
+        if out.returncode != 0 or "fallback answered" not in out.stdout:
+            failures.append(f"fallback: rc={out.returncode} out={out.stdout!r} err={out.stderr!r}")
+        if state.models != ["mock", "mock-fallback"]:
+            failures.append(f"fallback: models tried {state.models!r}")
+        if "switching to fallback mock-fallback" not in out.stderr:
+            failures.append(f"fallback: missing switch note; stderr={out.stderr!r}")
+
+        out, state, elapsed = case("transient", base, yes=True)
+        if out.returncode != 0 or "fallback answered" not in out.stdout:
+            failures.append(f"transient: rc={out.returncode} out={out.stdout!r} err={out.stderr!r}")
+        if state.models != ["mock", "mock", "mock"]:
+            failures.append(f"transient: models tried {state.models!r} (should retry same model)")
+        if "transient overload" not in out.stderr:
+            failures.append(f"transient: missing retry note; stderr={out.stderr!r}")
+
         mcp_dir = os.path.join(base, "mcp")
         os.makedirs(mcp_dir)
         with open(os.path.join(mcp_dir, ".mcp.json"), "w") as fh:
@@ -267,7 +313,7 @@ def main():
         for f in failures:
             print(" -", f)
         return 1
-    print("PASS: version, max-turns, approve, deny, bash timeout, mcp call, mcp call/init timeout, tui help/approve")
+    print("PASS: version, max-turns, approve, deny, bash timeout, fallback, transient retry, mcp call, mcp call/init timeout, tui help/approve")
     return 0
 
 

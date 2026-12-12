@@ -52,6 +52,12 @@ pub const BUILTINS: &[Spec] = &[
         summary: "show or switch the model",
     },
     Spec {
+        name: "models",
+        aliases: &[],
+        args: "[number|name]",
+        summary: "list provider models or switch by number",
+    },
+    Spec {
         name: "compact",
         aliases: &[],
         args: "[focus]",
@@ -245,7 +251,10 @@ mod tests {
 
     #[test]
     fn matches_prefixes() {
-        assert_eq!(match_names("mo"), vec!["model".to_string()]);
+        assert_eq!(
+            match_names("mo"),
+            vec!["model".to_string(), "models".to_string()]
+        );
         assert!(match_names("").contains(&"help".to_string()));
         assert!(match_names("zz").is_empty());
     }

@@ -27,8 +27,8 @@ pub fn specs() -> Value {
         {"type":"function","function":{"name":"read","description":"Read a text file with line numbers.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines, default 200"}},"required":["path"]}}},
         {"type":"function","function":{"name":"write","description":"Create or overwrite a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
         {"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. Fails if the old string is absent, or matches more than once unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
-        {"type":"function","function":{"name":"glob","description":"Find files by glob pattern, e.g. 'src/**/*.rs'.","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}},
-        {"type":"function","function":{"name":"grep","description":"Search file contents with a regex.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"}},"required":["pattern"]}}}
+        {"type":"function","function":{"name":"glob","description":"Find files by glob pattern, e.g. 'src/**/*.rs'. Searches the workspace unless 'path' names another directory (absolute, or relative to the workspace).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"directory to search in; default: workspace root"}},"required":["pattern"]}}},
+        {"type":"function","function":{"name":"grep","description":"Search file contents with a regex. Searches the workspace unless 'path' names another directory or a single file (absolute, or relative to the workspace).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"directory or file to search; default: workspace root"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"}},"required":["pattern"]}}}
     ])
 }
 
@@ -93,7 +93,7 @@ fn run(name: &str, args: &Value, root: &Path) -> String {
         "read" => read(arg(args, "path"), args, root),
         "write" => write(arg(args, "path"), arg(args, "content"), root),
         "edit" => edit(arg(args, "path"), args, root),
-        "glob" => glob(arg(args, "pattern"), root),
+        "glob" => glob(args, root),
         "grep" => grep(args, root),
         other => format!("unknown tool '{other}'"),
     }
@@ -217,6 +217,16 @@ fn read(path: &str, args: &Value, root: &Path) -> String {
     let p = resolve(root, path);
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+    // File::open succeeds on a directory under Linux, but every read then
+    // fails with EISDIR -- and Lines keeps yielding that error forever, so
+    // skipping errors here spun the CPU in an infinite loop.
+    match fs::metadata(&p) {
+        Ok(m) if m.is_dir() => {
+            return format!("error: {} is a directory, not a file", p.display());
+        }
+        Ok(_) => {}
+        Err(e) => return format!("error: {e}"),
+    }
     let file = match fs::File::open(&p) {
         Ok(f) => f,
         Err(e) => return format!("error: {e}"),
@@ -225,7 +235,7 @@ fn read(path: &str, args: &Value, root: &Path) -> String {
     let mut total = 0usize;
     for (idx, line) in BufReader::new(file).lines().enumerate() {
         let idx = idx + 1;
-        let Ok(line) = line else { continue };
+        let Ok(line) = line else { break };
         total = idx;
         if idx < offset {
             continue;
@@ -285,26 +295,82 @@ fn edit(path: &str, args: &Value, root: &Path) -> String {
     }
 }
 
-fn glob(pattern: &str, root: &Path) -> String {
+/// Cap on files walked per glob/grep, so pointing either at a huge tree
+/// (home, node_modules) returns a truncated answer instead of hanging.
+const MAX_SCANNED_FILES: usize = 20_000;
+
+/// The directory (or single file) a glob/grep should search: the optional
+/// `path` argument resolved against the workspace, else the workspace.
+/// A missing path is an error, never a silent "no matches" -- models used
+/// to pass `path` before it existed and were misled by empty results.
+fn search_root(args: &Value, root: &Path) -> Result<PathBuf, String> {
+    let p = arg(args, "path");
+    if p.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let resolved = resolve(root, p);
+    if resolved.exists() {
+        Ok(resolved)
+    } else {
+        Err(format!("error: path does not exist: {}", resolved.display()))
+    }
+}
+
+/// Path relative to `base`; when `path` IS `base` (single-file search),
+/// fall back to the file name so matching/output are never empty.
+fn rel_to(path: &Path, base: &Path) -> PathBuf {
+    match path.strip_prefix(base) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+        _ => path
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.to_path_buf()),
+    }
+}
+
+/// Workspace-relative when inside it, absolute otherwise -- a hit outside
+/// the workspace must not look like a workspace file.
+fn display_path(path: &Path, workspace: &Path) -> String {
+    match path.strip_prefix(workspace) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+        _ => path.display().to_string(),
+    }
+}
+
+fn glob(args: &Value, root: &Path) -> String {
+    let pattern = arg(args, "pattern");
     let glob = match Glob::new(pattern) {
         Ok(g) => g.compile_matcher(),
         Err(e) => return format!("error: invalid glob: {e}"),
     };
+    let search = match search_root(args, root) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     let mut found = Vec::new();
-    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    for entry in WalkBuilder::new(&search).hidden(false).build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
-        if glob.is_match(rel) {
-            found.push(rel.display().to_string());
+        scanned += 1;
+        if scanned > MAX_SCANNED_FILES {
+            truncated = true;
+            break;
+        }
+        if glob.is_match(rel_to(entry.path(), &search)) {
+            found.push(display_path(entry.path(), root));
             if found.len() >= 200 {
-                found.push("[... truncated at 200 files]".into());
+                truncated = true;
                 break;
             }
         }
     }
     found.sort();
+    if truncated {
+        found.push("[... truncated]".into());
+    }
     if found.is_empty() {
         "no files matched".into()
     } else {
@@ -320,27 +386,44 @@ fn grep(args: &Value, root: &Path) -> String {
         Ok(r) => r,
         Err(e) => return format!("error: invalid regex: {e}"),
     };
-    let mut builder = GlobSetBuilder::new();
-    if !glob.is_empty() {
+    // No glob argument means no filter. An empty GlobSet matches nothing,
+    // so building one unconditionally made every unfiltered grep return
+    // "no matches".
+    let filter = if glob.is_empty() {
+        None
+    } else {
+        let mut builder = GlobSetBuilder::new();
         match Glob::new(glob) {
             Ok(g) => {
                 builder.add(g);
             }
             Err(e) => return format!("error: invalid glob: {e}"),
         }
-    }
-    let filter = builder.build().ok();
+        match builder.build() {
+            Ok(f) => Some(f),
+            Err(e) => return format!("error: invalid glob: {e}"),
+        }
+    };
+    let search = match search_root(args, root) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
 
     let mut out = String::new();
     let mut hits = 0usize;
-    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+    let mut scanned = 0usize;
+    for entry in WalkBuilder::new(&search).hidden(false).build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
+        scanned += 1;
+        if scanned > MAX_SCANNED_FILES {
+            out.push_str("[... truncated: too many files]\n");
+            break;
+        }
         let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(path);
         if let Some(f) = &filter {
-            if !f.is_match(rel) {
+            if !f.is_match(rel_to(path, &search)) {
                 continue;
             }
         }
@@ -353,7 +436,7 @@ fn grep(args: &Value, root: &Path) -> String {
             if re.is_match(line) {
                 out.push_str(&format!(
                     "{}:{}: {}\n",
-                    rel.display(),
+                    display_path(path, root),
                     idx + 1,
                     clip_line(line.trim_end())
                 ));
@@ -407,15 +490,69 @@ mod tests {
     }
 
     #[test]
+    fn read_directory_errors_instead_of_looping() {
+        let dir = tempdir();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let out = read("sub", &json!({}), &dir);
+        assert!(out.contains("is a directory"), "{out}");
+        let missing = read("nope.txt", &json!({}), &dir);
+        assert!(missing.starts_with("error:"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn glob_and_grep_find_files() {
         let dir = tempdir();
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/lib.rs"), "fn hello() {}\n").unwrap();
-        let g = glob("src/**/*.rs", &dir);
+        let g = glob(&json!({"pattern":"src/**/*.rs"}), &dir);
         assert!(g.contains("src/lib.rs"), "glob returned: {g:?}");
         let hit = grep(&json!({"pattern":"hello","glob":"*.rs"}), &dir);
         assert!(hit.contains("src/lib.rs:1"), "{hit}");
+        // No glob filter must still match (empty GlobSet matches nothing).
+        let hit = grep(&json!({"pattern":"hello"}), &dir);
+        assert!(hit.contains("src/lib.rs:1"), "{hit}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_and_grep_honor_path() {
+        let dir = tempdir();
+        let outside = tempdir();
+        fs::write(dir.join("a.txt"), "needle in workspace\n").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/b.txt"), "needle outside\n").unwrap();
+        let outside_s = outside.display().to_string();
+
+        // Absolute path outside the workspace: found, shown absolute.
+        let hit = grep(&json!({"pattern":"needle","path":outside_s}), &dir);
+        assert!(hit.contains("b.txt:1"), "{hit}");
+        assert!(hit.contains(&outside_s), "hit should be absolute: {hit}");
+        assert!(!hit.contains("a.txt"), "{hit}");
+        let g = glob(&json!({"pattern":"**/*.txt","path":outside_s}), &dir);
+        assert!(g.contains("sub/b.txt"), "{g}");
+        assert!(!g.contains("a.txt"), "{g}");
+
+        // Relative path resolves against the workspace.
+        fs::create_dir_all(dir.join("inner")).unwrap();
+        fs::write(dir.join("inner/c.txt"), "needle inner\n").unwrap();
+        let hit = grep(&json!({"pattern":"needle","path":"inner"}), &dir);
+        assert!(hit.contains("inner/c.txt:1"), "{hit}");
+        assert!(!hit.contains("a.txt"), "{hit}");
+
+        // A single file as path searches just that file.
+        let file_s = outside.join("sub/b.txt").display().to_string();
+        let hit = grep(&json!({"pattern":"needle","path":file_s}), &dir);
+        assert!(hit.contains("b.txt:1"), "{hit}");
+
+        // Missing path errors loudly instead of "no matches".
+        let hit = grep(&json!({"pattern":"x","path":"/no/such/dir"}), &dir);
+        assert!(hit.starts_with("error: path does not exist"), "{hit}");
+        let g = glob(&json!({"pattern":"*.txt","path":"nope"}), &dir);
+        assert!(g.starts_with("error: path does not exist"), "{g}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[cfg(unix)]

@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-const INIT_PROMPT: &str = "Inspect this repository and create or update AGENTS.md with the instructions a coding agent needs: build, test, lint, style, architecture, and pitfalls. Keep it under 80 lines. Use the write or edit tool; it asks for approval. After writing, tell me to restart rcode so AGENTS.md is loaded.";
+const INIT_PROMPT: &str = "Yo! Check this repo out and whip up (or update) AGENTS.md with the essentials a coding agent needs: build, test, lint, style, architecture, and pitfalls. Keep it under 80 lines. Use the write/edit tools - they'll ask for approval. After you're done, remind me to restart rcode so AGENTS.md gets loaded!";
 
-const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository. Run `git diff` (and `git status`) with the bash tool; it asks for approval. Report correctness bugs, missing tests, and risks. Do not change files unless I ask. Keep the review short.";
+const REVIEW_PROMPT: &str = "Sup! Review the uncommitted changes in this repo. Run `git diff` (and `git status`) with the bash tool - it'll ask for approval. Report any bugs, missing tests, or risks. Don't change files unless I say. Keep it short and casual.";
 
 pub enum Ev {
     Token(String),
@@ -44,6 +44,7 @@ pub enum In {
     Submit(String),
     Clear,
     SetModel(String),
+    Models(String),
     SetAutoApprove(bool),
     Compact(String),
     Status,
@@ -419,6 +420,15 @@ impl App {
                 }
                 true
             }
+            "models" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /models");
+                } else {
+                    let _ = in_tx.send(In::Models(args.to_string()));
+                }
+                true
+            }
             "compact" => {
                 if self.busy {
                     self.blank();
@@ -748,6 +758,10 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
                     let result = chat.compact(&focus, &mut ui).map_err(|e| e.to_string());
                     let _ = ui.tx.send(Ev::Done(result));
                 }
+                In::Models(arg) => {
+                    let text = chat.models_command(&arg, &mut ui);
+                    ui.info(&text);
+                }
                 In::Status => ui.info(&chat.status()),
                 In::Mcp => ui.info(&chat.mcp_summary()),
             }
@@ -958,10 +972,12 @@ mod tests {
     fn app() -> App {
         App::new(&Config {
             model: "mock".into(),
+            fallback_models: Vec::new(),
             base_url: "http://127.0.0.1/v1".into(),
             api_key: String::new(),
             max_turns: 4,
             context_tokens: 0,
+            transient_retries: 0,
         })
     }
 
