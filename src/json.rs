@@ -138,8 +138,16 @@ impl Ui for JsonUi {
     }
 }
 
-pub fn run(cfg: Config, root: PathBuf, yes: bool) -> anyhow::Result<()> {
+pub fn run(
+    cfg: Config,
+    root: PathBuf,
+    yes: bool,
+    session: Option<(crate::session::Session, Vec<crate::agent::Msg>)>,
+) -> anyhow::Result<()> {
     let mut chat = Chat::new(cfg, root.clone());
+    if let Some((session, replayed)) = session {
+        chat.attach_session(session, replayed);
+    }
     chat.set_auto_approve(yes);
     let lines: Lines = Rc::new(RefCell::new(BufReader::new(std::io::stdin())));
     let mut ui = JsonUi {
@@ -155,6 +163,7 @@ pub fn run(cfg: Config, root: PathBuf, yes: bool) -> anyhow::Result<()> {
         "model": chat.model_name(),
         "root": root.display().to_string(),
         "auto_approve": yes,
+        "session": chat.session_id(),
     }));
     for note in chat.notes() {
         emit(json!({"type": "info", "text": format!("[mcp] {note}")}));
@@ -314,6 +323,7 @@ fn command_dispatch(
         }
         "mcp" => ui.info(&chat.mcp_summary()),
         "skills" => ui.info(&chat.skills_summary()),
+        "sessions" => ui.info(&crate::session::summary(10)),
         "todo" => {
             let (sub, rest) = match args.split_once(char::is_whitespace) {
                 Some((sub, rest)) => (sub.to_ascii_lowercase(), rest.trim()),

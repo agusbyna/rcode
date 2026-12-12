@@ -105,7 +105,12 @@ Tools: `bash`, `read`, `write`, `edit`, `glob`, `grep`.
   line to 200 characters.
 - Mutating tools (`bash`, `write`, `edit`) ask for approval in the TUI (`y` allows,
   `n`/Esc denies); `-p` denies them unless `--yes` is passed.
-- History lives for the session; `/clear` forgets it and Ctrl-C quits.
+- Sessions persist as append-only JSONL under `~/.rcode/sessions/`
+  (`RCODE_SESSION_DIR` overrides, `--no-session` / `RCODE_NO_SESSION` disables).
+  `rcode --continue` resumes the newest session for this directory,
+  `rcode --resume <id>` a specific one (`/sessions` lists them). The system
+  prompt is regenerated on resume, so instructions and skills stay current;
+  `/clear` and `/compact` are recorded as events and replayed.
 
 TUI:
 
@@ -144,6 +149,7 @@ The first word after `/` is the name; the rest becomes its arguments.
 | `/permissions ask` | Ask before every mutating tool and MCP call |
 | `/mcp` | List MCP servers, tool counts, and startup notes |
 | `/skills` | List skills found in `skills/` and `~/.rcode/skills/` |
+| `/sessions` | List persisted sessions (resume with `--resume <id>`) |
 | `/status` | Show model, endpoint, workspace, approvals, messages, tokens, MCP |
 | `/init` | Ask the model to create or update `AGENTS.md` |
 | `/review` | Ask the model to review the current diff |
@@ -171,7 +177,7 @@ Input, one JSON object per line:
 | `{"type":"quit"}` | Exit (EOF on stdin also exits) |
 
 Output events, one JSON object per line: `ready` (version, model, root,
-auto_approve) once at startup, then per turn any of `token` (streamed text),
+auto_approve, session id) once at startup, then per turn any of `token` (streamed text),
 `tool_start` (name, args), `tool_done` (name, output), `approval_request`
 (question — reply with an `approval` command), `usage` (prompt/completion
 tokens per provider request), `info`, `model`, `auto_approve`, and exactly
@@ -266,8 +272,8 @@ through a real PTY (`/help`, approval, startup note).
 ## Limits (deliberately out of scope)
 
 - One provider protocol; an Anthropic Messages adapter would be a second client.
-- No subagents, hooks, custom commands, autocomplete, provider profiles,
-  worktrees, or session persistence; the command set is built in. Skills are
+- No subagents, hooks, custom commands, autocomplete, provider profiles, or
+  worktrees; the command set is built in. Skills are
   plain `SKILL.md` files (see Skills above), not a package system.
 - No sandbox: `bash` runs arbitrary commands as you. Mutating tools confirm first.
 - Parallel tool calls from the model run sequentially.

@@ -82,6 +82,12 @@ pub const BUILTINS: &[Spec] = &[
         summary: "list skills (skills/<name>/SKILL.md)",
     },
     Spec {
+        name: "sessions",
+        aliases: &[],
+        args: "",
+        summary: "list persisted sessions",
+    },
+    Spec {
         name: "status",
         aliases: &[],
         args: "",

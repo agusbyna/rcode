@@ -50,6 +50,7 @@ pub enum In {
     Status,
     Mcp,
     Skills,
+    Sessions,
     TodoAdd(String),
     TodoList,
     TodoClear,
@@ -528,6 +529,10 @@ impl App {
                 }
                 true
             }
+            "sessions" => {
+                let _ = in_tx.send(In::Sessions);
+                true
+            }
             "status" => {
                 if self.busy {
                     self.blank();
@@ -770,12 +775,25 @@ fn common_prefix(names: &[String]) -> String {
     first[..end].to_string()
 }
 
-pub fn run(cfg: Config) -> anyhow::Result<()> {
+pub fn run(
+    cfg: Config,
+    session: Option<(crate::session::Session, Vec<crate::agent::Msg>)>,
+) -> anyhow::Result<()> {
     let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
     let (in_tx, in_rx) = mpsc::channel::<In>();
     let (cfg_worker, tx_worker) = (cfg.clone(), ev_tx.clone());
     std::thread::spawn(move || {
         let mut chat = Chat::new(cfg_worker, std::env::current_dir().unwrap_or_default());
+        if let Some((session, replayed)) = session {
+            let resumed = replayed.len();
+            chat.attach_session(session, replayed);
+            if resumed > 0 {
+                let _ = tx_worker.send(Ev::Notice(format!(
+                    "resumed session {} ({resumed} messages)",
+                    chat.session_id().unwrap_or("?")
+                )));
+            }
+        }
         let mut todos: Vec<String> = Vec::new();
         let mut ui = TuiUi { tx: tx_worker };
         for note in chat.notes() {
@@ -812,6 +830,7 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
                 In::Status => ui.info(&chat.status()),
                 In::Mcp => ui.info(&chat.mcp_summary()),
                 In::Skills => ui.info(&chat.skills_summary()),
+                In::Sessions => ui.info(&crate::session::summary(10)),
                 In::TodoAdd(task) => {
                     todos.push(task);
                     ui.info(&commands::todo_list_text(&todos));

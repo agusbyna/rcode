@@ -2,6 +2,7 @@ mod agent;
 mod commands;
 mod json;
 mod mcp;
+mod session;
 mod skills;
 mod sse;
 mod tools;
@@ -34,12 +35,18 @@ OPTIONS:
       --max-turns <N>    tool rounds per request, default 40 (min 1)
       --context-tokens <N>  auto-compact at 75% of this window; default off
                            (env RCODE_CONTEXT_TOKENS)
+  -c, --continue         resume the newest session for this directory
+      --resume <ID>      resume a session by id (see /sessions) or path
+      --no-session       do not persist this session (env RCODE_NO_SESSION)
   -V, --version          print version
   -h, --help
 
 ENV:
   OPENAI_API_KEY, OPENAI_BASE_URL, MODEL, FALLBACK_MODELS,
-  RCODE_CONTEXT_TOKENS, RCODE_TRANSIENT_RETRIES
+  RCODE_CONTEXT_TOKENS, RCODE_TRANSIENT_RETRIES, RCODE_SESSION_DIR,
+  RCODE_NO_SESSION
+
+Sessions persist as append-only JSONL under ~/.rcode/sessions/.
 
 TUI:
   /help lists commands; PgUp/PgDn or the wheel scroll; Ctrl-C quits.
@@ -58,6 +65,9 @@ fn run() -> anyhow::Result<()> {
     let mut prompt: Option<String> = None;
     let mut json_mode = false;
     let mut yes = false;
+    let mut continue_session = false;
+    let mut resume: Option<String> = None;
+    let mut no_session = std::env::var_os("RCODE_NO_SESSION").is_some();
     let mut model = std::env::var("MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
     let mut base_url = std::env::var("OPENAI_BASE_URL")
         .unwrap_or_else(|_| "https://api.openai.com/v1".into());
@@ -87,6 +97,14 @@ fn run() -> anyhow::Result<()> {
             }
             "-y" | "--yes" => yes = true,
             "--json" => json_mode = true,
+            "-c" | "--continue" => continue_session = true,
+            "--resume" => {
+                resume = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--resume needs a session id"))?,
+                )
+            }
+            "--no-session" => no_session = true,
             "-p" | "--print" => {
                 prompt = Some(args.next().ok_or_else(|| anyhow::anyhow!("-p needs a prompt"))?)
             }
@@ -142,11 +160,22 @@ fn run() -> anyhow::Result<()> {
         anyhow::bail!("--json and -p cannot be combined");
     }
 
+    let session = open_session(
+        &root,
+        &cfg.model,
+        continue_session,
+        resume.as_deref(),
+        no_session,
+    )?;
+
     match prompt {
-        _ if json_mode => json::run(cfg, root, yes),
+        _ if json_mode => json::run(cfg, root, yes, session),
         Some(prompt) => {
             let mut ui = Headless { approve: yes };
             let mut chat = Chat::new(cfg, root);
+            if let Some((session, replayed)) = session {
+                chat.attach_session(session, replayed);
+            }
             chat.set_auto_approve(yes);
             for note in chat.notes() {
                 eprintln!("[mcp] {note}");
@@ -155,6 +184,37 @@ fn run() -> anyhow::Result<()> {
             println!();
             Ok(())
         }
-        None => tui::run(cfg),
+        None => tui::run(cfg, session),
+    }
+}
+
+/// Resolve --continue / --resume / fresh session. Persistence failures
+/// degrade to no session with a warning, never a hard error — except an
+/// explicitly named --resume that does not exist.
+fn open_session(
+    root: &std::path::Path,
+    model: &str,
+    continue_session: bool,
+    resume: Option<&str>,
+    no_session: bool,
+) -> anyhow::Result<Option<(session::Session, Vec<agent::Msg>)>> {
+    if no_session {
+        return Ok(None);
+    }
+    if let Some(spec) = resume {
+        let path = session::resolve(spec)?;
+        let replayed = session::replay(&path)?;
+        return Ok(Some((session::Session::open(&path)?, replayed)));
+    }
+    if continue_session && let Some(path) = session::latest_for(root) {
+        let replayed = session::replay(&path)?;
+        return Ok(Some((session::Session::open(&path)?, replayed)));
+    }
+    match session::Session::create(root, model) {
+        Ok(session) => Ok(Some((session, Vec::new()))),
+        Err(e) => {
+            eprintln!("[session] persistence off: {e}");
+            Ok(None)
+        }
     }
 }

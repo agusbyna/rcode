@@ -1,6 +1,7 @@
 //! Provider client (OpenAI-compatible), conversation state, tool loop.
 
 use crate::mcp::{self, Server, ToolSpec};
+use crate::session::Session;
 use crate::skills::{self, Skill};
 use crate::sse::{self, StreamAcc};
 use crate::tools;
@@ -228,6 +229,7 @@ pub struct Chat {
     auto_approve: bool,
     instructions: Vec<String>,
     skills: Vec<Skill>,
+    session: Option<Session>,
 }
 
 impl Chat {
@@ -274,6 +276,24 @@ impl Chat {
             auto_approve: false,
             instructions: instruction_names,
             skills,
+            session: None,
+        }
+    }
+
+    /// Attach a persistent session, replaying its messages after the
+    /// freshly generated system prompt.
+    pub fn attach_session(&mut self, session: Session, replayed: Vec<Msg>) {
+        self.history.extend(replayed);
+        self.session = Some(session);
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.id.as_str())
+    }
+
+    fn record(&mut self, msg: &Msg) {
+        if let Some(session) = &mut self.session {
+            session.message(msg);
         }
     }
 
@@ -287,6 +307,9 @@ impl Chat {
         self.history.truncate(1);
         self.usage = Totals::default();
         self.last_prompt = 0;
+        if let Some(session) = &mut self.session {
+            session.append(&json!({"type": "clear"}));
+        }
     }
 
     pub fn set_model(&mut self, name: &str) -> String {
@@ -534,6 +557,9 @@ impl Chat {
         self.history.push(Msg::User(format!(
             "Summary of the conversation so far:\n\n{summary}"
         )));
+        if let Some(session) = &mut self.session {
+            session.append(&json!({"type": "compact", "summary": summary}));
+        }
         self.last_prompt = 0;
         ui.info(&format!("compacted {before} messages into a summary"));
         Ok(())
@@ -691,7 +717,9 @@ impl Chat {
     pub fn send(&mut self, input: &str, ui: &mut dyn Ui) -> anyhow::Result<()> {
         // Between user turns only: compacting mid tool loop would drop pending tool results.
         self.auto_compact(ui);
-        self.history.push(Msg::User(input.to_string()));
+        let user = Msg::User(input.to_string());
+        self.record(&user);
+        self.history.push(user);
         for _ in 0..self.cfg.max_turns {
             let (content, calls, usage) = self.turn(ui)?;
             self.usage.requests += 1;
@@ -701,10 +729,12 @@ impl Chat {
                 self.last_prompt = usage.prompt;
                 ui.usage(usage.prompt, usage.completion);
             }
-            self.history.push(Msg::Assistant {
+            let assistant = Msg::Assistant {
                 content: content.clone(),
                 calls: calls.clone(),
-            });
+            };
+            self.record(&assistant);
+            self.history.push(assistant);
             if calls.is_empty() {
                 if content.trim().is_empty() {
                     anyhow::bail!("model returned an empty reply");
@@ -719,10 +749,12 @@ impl Chat {
                 } else {
                     self.exec_tool(&call.name, &args, ui)
                 };
-                self.history.push(Msg::Tool {
+                let tool = Msg::Tool {
                     id: call.id.clone(),
                     content: result,
-                });
+                };
+                self.record(&tool);
+                self.history.push(tool);
             }
         }
         anyhow::bail!("stopped after {} turns without a final answer", self.cfg.max_turns)
