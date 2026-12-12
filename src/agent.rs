@@ -1,6 +1,7 @@
 //! Provider client (OpenAI-compatible), conversation state, tool loop.
 
 use crate::mcp::{self, Server, ToolSpec};
+use crate::skills::{self, Skill};
 use crate::sse::{self, StreamAcc};
 use crate::tools;
 use serde_json::{Value, json};
@@ -226,6 +227,7 @@ pub struct Chat {
     last_prompt: u64,
     auto_approve: bool,
     instructions: Vec<String>,
+    skills: Vec<Skill>,
 }
 
 impl Chat {
@@ -239,6 +241,9 @@ impl Chat {
         for (name, text) in &instructions {
             system.push_str(&format!("\n\n# {name}\n{text}"));
         }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let skills = skills::discover(&root, home.as_deref());
+        system.push_str(&skills::catalog(&skills));
         let (mcp, mcp_tools, notes) = mcp::start_all(&root);
         // Long streamed replies outlive reqwest's 30s default; only cap connecting.
         let client = reqwest::blocking::Client::builder()
@@ -268,6 +273,7 @@ impl Chat {
             last_prompt: 0,
             auto_approve: false,
             instructions: instruction_names,
+            skills,
         }
     }
 
@@ -403,6 +409,14 @@ impl Chat {
         self.auto_approve = on;
     }
 
+    pub fn auto_approve(&self) -> bool {
+        self.auto_approve
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model
+    }
+
     pub fn mcp_summary(&self) -> String {
         if self.mcp.is_empty() {
             return "mcp: no servers".to_string();
@@ -425,9 +439,13 @@ impl Chat {
         out
     }
 
+    pub fn skills_summary(&self) -> String {
+        skills::list_text(&self.skills)
+    }
+
     pub fn status(&self) -> String {
         let mut out = format!(
-            "model: {}\ndefault: {}\nfallbacks: {}\nendpoint: {}\nworkspace: {}\nauto-approve: {}\nmessages: {}\ntokens: {} in / {} out · requests: {}\nmcp: {} server(s), {} tool(s)\ninstructions: {}",
+            "model: {}\ndefault: {}\nfallbacks: {}\nendpoint: {}\nworkspace: {}\nauto-approve: {}\nmessages: {}\ntokens: {} in / {} out · requests: {}\nmcp: {} server(s), {} tool(s)\ninstructions: {}\nskills: {}",
             self.model,
             self.default_model,
             if self.fallbacks.is_empty() {
@@ -448,6 +466,15 @@ impl Chat {
                 "none".to_string()
             } else {
                 self.instructions.join(", ")
+            },
+            if self.skills.is_empty() {
+                "none".to_string()
+            } else {
+                self.skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             },
         );
         if !self.notes.is_empty() {

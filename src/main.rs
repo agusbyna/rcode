@@ -1,6 +1,8 @@
 mod agent;
 mod commands;
+mod json;
 mod mcp;
+mod skills;
 mod sse;
 mod tools;
 mod tui;
@@ -14,10 +16,13 @@ USAGE:
   rcode                 start the TUI
   rcode -p \"prompt\"     one-shot, print the answer, exit
   rcode -p \"...\" -y     one-shot with tools auto-approved
+  rcode --json          headless JSON mode: NDJSON commands on stdin,
+                        NDJSON events on stdout, one session per process
 
 OPTIONS:
   -p, --print <PROMPT>   non-interactive mode
-  -y, --yes              approve mutating tools without asking (one-shot only)
+      --json             headless JSON mode (see README for the protocol)
+  -y, --yes              approve mutating tools without asking (one-shot/JSON)
       --model <MODEL>    default: $MODEL or gpt-4o-mini
       --fallback-models <A,B>  switch to these, in order, when the active
                            model hits a rate/quota limit or provider 5xx
@@ -51,6 +56,7 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let mut prompt: Option<String> = None;
+    let mut json_mode = false;
     let mut yes = false;
     let mut model = std::env::var("MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
     let mut base_url = std::env::var("OPENAI_BASE_URL")
@@ -80,6 +86,7 @@ fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
             "-y" | "--yes" => yes = true,
+            "--json" => json_mode = true,
             "-p" | "--print" => {
                 prompt = Some(args.next().ok_or_else(|| anyhow::anyhow!("-p needs a prompt"))?)
             }
@@ -131,7 +138,12 @@ fn run() -> anyhow::Result<()> {
     };
     let root = std::env::current_dir()?;
 
+    if json_mode && prompt.is_some() {
+        anyhow::bail!("--json and -p cannot be combined");
+    }
+
     match prompt {
+        _ if json_mode => json::run(cfg, root, yes),
         Some(prompt) => {
             let mut ui = Headless { approve: yes };
             let mut chat = Chat::new(cfg, root);

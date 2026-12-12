@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-const INIT_PROMPT: &str = "Yo! Check this repo out and whip up (or update) AGENTS.md with the essentials a coding agent needs: build, test, lint, style, architecture, and pitfalls. Keep it under 80 lines. Use the write/edit tools - they'll ask for approval. After you're done, remind me to restart rcode so AGENTS.md gets loaded!";
+pub(crate) const INIT_PROMPT: &str = "Yo! Check this repo out and whip up (or update) AGENTS.md with the essentials a coding agent needs: build, test, lint, style, architecture, and pitfalls. Keep it under 80 lines. Use the write/edit tools - they'll ask for approval. After you're done, remind me to restart rcode so AGENTS.md gets loaded!";
 
-const REVIEW_PROMPT: &str = "Sup! Review the uncommitted changes in this repo. Run `git diff` (and `git status`) with the bash tool - it'll ask for approval. Report any bugs, missing tests, or risks. Don't change files unless I say. Keep it short and casual.";
+pub(crate) const REVIEW_PROMPT: &str = "Sup! Review the uncommitted changes in this repo. Run `git diff` (and `git status`) with the bash tool - it'll ask for approval. Report any bugs, missing tests, or risks. Don't change files unless I say. Keep it short and casual.";
 
 pub enum Ev {
     Token(String),
@@ -49,6 +49,10 @@ pub enum In {
     Compact(String),
     Status,
     Mcp,
+    Skills,
+    TodoAdd(String),
+    TodoList,
+    TodoClear,
 }
 
 struct TuiUi {
@@ -473,12 +477,54 @@ impl App {
                 }
                 true
             }
+            "todo" => {
+                let (sub, rest) = match args.split_once(char::is_whitespace) {
+                    Some((sub, rest)) => (sub.to_ascii_lowercase(), rest.trim()),
+                    None => (args.to_ascii_lowercase(), ""),
+                };
+                match sub.as_str() {
+                    "add" => {
+                        let task = rest.trim_matches(|c| c == '"' || c == '\'');
+                        if task.is_empty() {
+                            self.blank();
+                            self.warn("usage: /todo add <description>");
+                        } else {
+                            let _ = in_tx.send(In::TodoAdd(task.to_string()));
+                        }
+                    }
+                    "" | "list" => {
+                        let _ = in_tx.send(In::TodoList);
+                    }
+                    "clear" => {
+                        if self.busy {
+                            self.blank();
+                            self.warn("wait for the current turn before /todo clear");
+                        } else {
+                            let _ = in_tx.send(In::TodoClear);
+                        }
+                    }
+                    _ => {
+                        self.blank();
+                        self.warn("usage: /todo [add <description>|list|clear]");
+                    }
+                }
+                true
+            }
             "mcp" => {
                 if self.busy {
                     self.blank();
                     self.warn("wait for the current turn before /mcp");
                 } else {
                     let _ = in_tx.send(In::Mcp);
+                }
+                true
+            }
+            "skills" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /skills");
+                } else {
+                    let _ = in_tx.send(In::Skills);
                 }
                 true
             }
@@ -730,6 +776,7 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
     let (cfg_worker, tx_worker) = (cfg.clone(), ev_tx.clone());
     std::thread::spawn(move || {
         let mut chat = Chat::new(cfg_worker, std::env::current_dir().unwrap_or_default());
+        let mut todos: Vec<String> = Vec::new();
         let mut ui = TuiUi { tx: tx_worker };
         for note in chat.notes() {
             let _ = ui.tx.send(Ev::Notice(note.clone()));
@@ -764,6 +811,17 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
                 }
                 In::Status => ui.info(&chat.status()),
                 In::Mcp => ui.info(&chat.mcp_summary()),
+                In::Skills => ui.info(&chat.skills_summary()),
+                In::TodoAdd(task) => {
+                    todos.push(task);
+                    ui.info(&commands::todo_list_text(&todos));
+                }
+                In::TodoList => ui.info(&commands::todo_list_text(&todos)),
+                In::TodoClear => {
+                    let count = todos.len();
+                    todos.clear();
+                    ui.info(&format!("todos cleared ({count})"));
+                }
             }
         }
     });

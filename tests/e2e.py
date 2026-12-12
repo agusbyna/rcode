@@ -3,8 +3,7 @@
 
 Covers: --version, --max-turns validation, headless approval, denial feedback,
 bash timeout, MCP tool call, model fallback on 429, transient overload
-retry, and the TUI
-help/approval flow over a real PTY.
+retry, headless JSON mode, and the TUI help/approval flow over a real PTY.
 
 Usage: python3 tests/e2e.py [path-to-rcode]
 """
@@ -182,6 +181,59 @@ def run_tui(workdir, port):
     return asserted, helped, wrote, code, saw_note
 
 
+def run_json(workdir, port):
+    """Drive --json mode: ready, ping, approval flow, command, bad input."""
+    proc = subprocess.Popen([BIN, "--json"], cwd=workdir, env=env_for(port),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    events = []
+    pending = []
+
+    def send(obj):
+        proc.stdin.write(obj if isinstance(obj, str) else json.dumps(obj))
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+
+    def read_until(kind, timeout=15):
+        # Raw fd reads with our own line buffer: select() + buffered
+        # readline() can strand a complete line inside Python's buffer.
+        end = time.time() + timeout
+        buf = b""
+        while time.time() < end:
+            while pending:
+                event = pending.pop(0)
+                events.append(event)
+                if event.get("type") == kind:
+                    return event
+            r, _, _ = select.select([proc.stdout], [], [], 0.1)
+            if not r:
+                continue
+            chunk = os.read(proc.stdout.fileno(), 1 << 16)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if line.strip():
+                    pending.append(json.loads(line))
+        return None
+
+    ready = read_until("ready")
+    send({"type": "ping"})
+    pong = read_until("pong")
+    send({"type": "prompt", "text": "tulis proof.txt"})
+    approval = read_until("approval_request")
+    send({"type": "approval", "approved": True})
+    done = read_until("done")
+    send({"type": "prompt", "text": "/status"})
+    status_done = read_until("done")
+    send("bukan json")
+    bad = read_until("error")
+    send({"type": "quit"})
+    code = proc.wait(timeout=5)
+    return ready, pong, approval, done, status_done, bad, code, events
+
+
 def main():
     failures = []
     with tempfile.TemporaryDirectory(prefix="rcode-e2e-") as base:
@@ -285,6 +337,36 @@ def main():
         if out.returncode != 0 or "Selesai" not in out.stdout:
             failures.append(f"mcp init timeout: session did not continue, out={out.stdout!r}")
 
+        if os.path.exists(proof):
+            os.remove(proof)
+        srv, port = make_server(State(), "write")
+        try:
+            ready, pong, approval, done, status_done, bad, code, events = \
+                run_json(base, port)
+        finally:
+            srv.shutdown()
+        if not ready or ready.get("model") != "mock":
+            failures.append(f"json: ready={ready!r}")
+        if not pong:
+            failures.append("json: no pong")
+        if not approval or "write" not in approval.get("question", ""):
+            failures.append(f"json: approval={approval!r}")
+        kinds = [e.get("type") for e in events]
+        if "tool_start" not in kinds or "tool_done" not in kinds:
+            failures.append(f"json: missing tool events {kinds!r}")
+        text = "".join(e.get("text", "") for e in events if e.get("type") == "token")
+        if "Selesai" not in text:
+            failures.append(f"json: token text={text!r}")
+        if not done or not status_done:
+            failures.append("json: missing done (prompt or /status)")
+        if not bad:
+            failures.append("json: bad input produced no error event")
+        if code != 0:
+            failures.append(f"json: exit code {code}")
+        if not os.path.exists(proof):
+            failures.append("json: file not written after approval")
+        os.remove(proof)
+
         with open(os.path.join(base, ".mcp.json"), "w") as fh:
             json.dump({"mcpServers": {"echo": {
                 "command": sys.executable,
@@ -313,7 +395,7 @@ def main():
         for f in failures:
             print(" -", f)
         return 1
-    print("PASS: version, max-turns, approve, deny, bash timeout, fallback, transient retry, mcp call, mcp call/init timeout, tui help/approve")
+    print("PASS: version, max-turns, approve, deny, bash timeout, fallback, transient retry, mcp call, mcp call/init timeout, json mode, tui help/approve")
     return 0
 
 

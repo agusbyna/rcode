@@ -76,6 +76,12 @@ pub const BUILTINS: &[Spec] = &[
         summary: "list MCP servers and tools",
     },
     Spec {
+        name: "skills",
+        aliases: &["skill"],
+        args: "",
+        summary: "list skills (skills/<name>/SKILL.md)",
+    },
+    Spec {
         name: "status",
         aliases: &[],
         args: "",
@@ -92,6 +98,12 @@ pub const BUILTINS: &[Spec] = &[
         aliases: &[],
         args: "",
         summary: "review the current diff",
+    },
+    Spec {
+        name: "todo",
+        aliases: &["task"],
+        args: "[add <description>|list|clear]",
+        summary: "session todo list",
     },
 ];
 
@@ -159,6 +171,17 @@ pub fn help_text() -> String {
         }
     }
     out.push_str("\nmodel: /model [name|default] · context: /compact [focus]\n");
+    out
+}
+
+pub fn todo_list_text(todos: &[String]) -> String {
+    if todos.is_empty() {
+        return "todos: none".to_string();
+    }
+    let mut out = String::from("todos:");
+    for (index, task) in todos.iter().enumerate() {
+        out.push_str(&format!("\n  {}. {task}", index + 1));
+    }
     out
 }
 

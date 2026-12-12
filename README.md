@@ -117,7 +117,8 @@ TUI:
 
 ## Commands
 
-Commands exist in the TUI and are recognized only at the start of an input line.
+Commands exist in the TUI and in headless JSON mode, recognized only at the
+start of an input line.
 The first word after `/` is the name; the rest becomes its arguments.
 
 | Command | What it does |
@@ -136,6 +137,7 @@ The first word after `/` is the name; the rest becomes its arguments.
 | `/permissions auto` | Auto-approve mutating tools and MCP calls |
 | `/permissions ask` | Ask before every mutating tool and MCP call |
 | `/mcp` | List MCP servers, tool counts, and startup notes |
+| `/skills` | List skills found in `skills/` and `~/.rcode/skills/` |
 | `/status` | Show model, endpoint, workspace, approvals, messages, tokens, MCP |
 | `/init` | Ask the model to create or update `AGENTS.md` |
 | `/review` | Ask the model to review the current diff |
@@ -145,12 +147,77 @@ The first word after `/` is the name; the rest becomes its arguments.
 and `/status` update the agent state. `/init` and `/review` send a prompt to the
 model, so they use tools and approvals like a normal task.
 
+## Headless JSON mode
+
+`rcode --json` turns rcode into an agent harness for another program: NDJSON
+commands on stdin, NDJSON events on stdout, one long-lived process per
+session. The conversation history stays in memory between prompts, so the
+host pays no respawn or context-rebuild cost per turn. `--yes` auto-approves
+mutating tools; without it, approvals go through the protocol.
+
+Input, one JSON object per line:
+
+| Command | Meaning |
+|---|---|
+| `{"type":"prompt","text":"..."}` | Run a turn. Text starting with `/` dispatches a command, as in the TUI |
+| `{"type":"approval","approved":true}` | Answer a pending `approval_request` |
+| `{"type":"ping"}` | Answered with `{"type":"pong"}` |
+| `{"type":"quit"}` | Exit (EOF on stdin also exits) |
+
+Output events, one JSON object per line: `ready` (version, model, root,
+auto_approve) once at startup, then per turn any of `token` (streamed text),
+`tool_start` (name, args), `tool_done` (name, output), `approval_request`
+(question — reply with an `approval` command), `usage` (prompt/completion
+tokens per provider request), `info`, `model`, `auto_approve`, and exactly
+one terminal event per prompt: `done` (with cumulative session usage) or
+`error` (message). Malformed input gets an `error` event and the session
+continues.
+
+```console
+$ rcode --json --yes
+{"type":"ready","version":"0.1.0","model":"gpt-4o-mini","root":"/home/you/project","auto_approve":true}
+{"type":"prompt","text":"which files define the CLI?"}
+{"type":"tool_start","name":"grep","args":{"pattern":"--json"}}
+{"type":"tool_done","name":"grep","output":"src/main.rs: ..."}
+{"type":"token","text":"The CLI lives in "}
+...
+{"type":"done","usage":{"prompt":1234,"completion":56,"requests":2}}
+```
+
 ## Project instructions
 
 `AGENTS.md` and `RCODE.md` in the workspace root are loaded into the system
 prompt at startup (up to 16 KiB each; `RCODE.md` is appended after `AGENTS.md`).
 `/status` lists which files were loaded. `/init` asks the model to create or
 update `AGENTS.md`; restart rcode afterwards so the new file is loaded.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`: capability as text, not code. Put
+skills in `skills/<name>/SKILL.md` in the workspace, or
+`~/.rcode/skills/<name>/SKILL.md` for personal skills available everywhere
+(the workspace wins on a name clash). This repo ships one example:
+`skills/commit-rapi/`.
+
+```markdown
+---
+name: commit-rapi
+description: Use when asked to commit changes. Writes a conventional commit message from the actual diff and verifies tests pass first.
+---
+
+# Commit rapi
+
+Instructions the model follows when the skill applies...
+```
+
+At startup only the catalog — name plus description per skill — is appended
+to the system prompt. When a task matches a description, the model reads
+the full `SKILL.md` with the existing `read` tool and follows it; skills
+that do not match cost one catalog line each. `/skills` lists what was
+found, `/status` names them. The description is the trigger, so write it
+as "use when ...", not as a title. A skill is instructions from a file,
+with the same trust as `AGENTS.md`: read a skill before using one from a
+repository you do not control.
 
 ## MCP
 
