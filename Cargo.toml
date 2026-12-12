@@ -2,6 +2,9 @@
 name = "rcode"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Minimal terminal coding agent in Rust for any OpenAI-compatible endpoint"
+repository = "https://github.com/agusbyna/rcode"
 
 [dependencies]
 anyhow = "1.0.105"

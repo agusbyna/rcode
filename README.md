@@ -13,7 +13,13 @@ $ rcode -p "..." --yes       # one-shot, tools auto-approved
 
 ## Install
 
-Build from source; there is no Homebrew formula or binary release yet.
+Prebuilt binaries for Linux (x86_64) and macOS (Apple Silicon and Intel) are
+attached to each [GitHub release](https://github.com/agusbyna/rcode/releases):
+download the archive for your platform, verify it against `SHA256SUMS`, and put
+`rcode` somewhere on your `PATH`. On macOS, clear the quarantine flag once:
+`xattr -d com.apple.quarantine ./rcode`.
+
+Or build from source.
 
 macOS:
 
@@ -260,8 +266,13 @@ through a real PTY (`/help`, approval, startup note).
 ## Limits (deliberately out of scope)
 
 - One provider protocol; an Anthropic Messages adapter would be a second client.
-- No subagents, hooks, skills, custom commands, autocomplete, provider profiles,
-  worktrees, or session persistence; the command set is built in.
+- No subagents, hooks, custom commands, autocomplete, provider profiles,
+  worktrees, or session persistence; the command set is built in. Skills are
+  plain `SKILL.md` files (see Skills above), not a package system.
 - No sandbox: `bash` runs arbitrary commands as you. Mutating tools confirm first.
 - Parallel tool calls from the model run sequentially.
 - The TUI needs a real terminal; Windows is untested.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
