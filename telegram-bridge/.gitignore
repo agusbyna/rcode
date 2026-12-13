@@ -1,0 +1,5 @@
+config.json
+state.json
+bridge.log
+__pycache__/
+*.bak-*

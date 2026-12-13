@@ -1,0 +1,15 @@
+{
+  "credential": "custom.telegram-rcode",
+  "plain_token": "",
+  "allowed_user_ids": [123456789],
+  "workspace": "~/workspace/rcode",
+  "rcode_bin": "~/.cargo/bin/rcode",
+  "base_url": "http://127.0.0.1:17070/v1",
+  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "fallback_models": "nvidia/nemotron-3.5-lightning:free,meta/muse-ember-1.1:free,mimo-v2.6-flash-free",
+  "auto_approve": true,
+  "rcode_timeout": 900,
+  "approval_timeout": 120,
+  "history_chars": 12000,
+  "poll_timeout": 50
+}
