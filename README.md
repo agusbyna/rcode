@@ -196,6 +196,14 @@ $ rcode --json --yes
 {"type":"done","usage":{"prompt":1234,"completion":56,"requests":2}}
 ```
 
+### Telegram bridge
+
+`telegram-bridge/` is a ready-made host for the JSON mode: chat from
+Telegram, one persistent `rcode --json` session per chat, replies back to
+Telegram. It also sends files from the chat's workspace as documents
+(`/kirim <filename>`, max 20 MB). See `telegram-bridge/README.md` for
+setup; you bring your own bot token.
+
 ## Project instructions
 
 `AGENTS.md` and `RCODE.md` in the workspace root are loaded into the system

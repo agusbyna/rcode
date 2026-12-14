@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Session {
     pub id: String,
+    pub path: PathBuf,
     file: File,
 }
 
@@ -67,6 +68,7 @@ impl Session {
         let path = dir.join(format!("{id}.jsonl"));
         let mut session = Self {
             id,
+            path: path.clone(),
             file: OpenOptions::new().create(true).append(true).open(&path)?,
         };
         session.append(&json!({
@@ -85,6 +87,7 @@ impl Session {
             .unwrap_or_default();
         Ok(Self {
             id,
+            path: path.to_path_buf(),
             file: OpenOptions::new().append(true).open(path)?,
         })
     }

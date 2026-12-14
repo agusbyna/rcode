@@ -170,8 +170,7 @@ def run_tui(workdir, port):
     pump(1.0)
     saw_note = wait_for("mcpecho:1tool(s)", 3)
     os.write(master, b"/help\r")
-    # the help body is taller than the viewport; its last line stays visible
-    helped = wait_for("keys:Enter", 5)
+    helped = wait_for("commands:", 5)
     os.write(master, b"tulis proof.txt\r")
     asserted = wait_for("allowwrite?", 10)
     os.write(master, b"y")

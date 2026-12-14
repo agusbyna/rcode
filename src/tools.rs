@@ -28,7 +28,8 @@ pub fn specs() -> Value {
         {"type":"function","function":{"name":"write","description":"Create or overwrite a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
         {"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. Fails if the old string is absent, or matches more than once unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
         {"type":"function","function":{"name":"glob","description":"Find files by glob pattern, e.g. 'src/**/*.rs'. Searches the workspace unless 'path' names another directory (absolute, or relative to the workspace).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"directory to search in; default: workspace root"}},"required":["pattern"]}}},
-        {"type":"function","function":{"name":"grep","description":"Search file contents with a regex. Searches the workspace unless 'path' names another directory or a single file (absolute, or relative to the workspace).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"directory or file to search; default: workspace root"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"}},"required":["pattern"]}}}
+        {"type":"function","function":{"name":"grep","description":"Search file contents with a regex. Searches the workspace unless 'path' names another directory or a single file (absolute, or relative to the workspace).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"directory or file to search; default: workspace root"},"glob":{"type":"string"},"case_insensitive":{"type":"boolean"}},"required":["pattern"]}}},
+        {"type":"function","function":{"name":"tree","description":"Show directory tree structure. Parameters: path (directory to start from), depth (max depth, optional, default 3).","parameters":{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"}},"required":["path"]}}}
     ])
 }
 
@@ -95,6 +96,7 @@ fn run(name: &str, args: &Value, root: &Path) -> String {
         "edit" => edit(arg(args, "path"), args, root),
         "glob" => glob(args, root),
         "grep" => grep(args, root),
+        "tree" => tree(args, root),
         other => format!("unknown tool '{other}'"),
     }
 }
@@ -455,6 +457,63 @@ fn grep(args: &Value, root: &Path) -> String {
     }
 }
 
+
+/// Directory tree, directories first, hidden entries skipped, capped so a
+/// huge workspace cannot flood the model. `depth` defaults to 3, max 10.
+fn tree(args: &Value, root: &Path) -> String {
+    let path = arg(args, "path");
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_i64)
+        .unwrap_or(3)
+        .clamp(1, 10) as usize;
+    let start = resolve(root, if path.is_empty() { "." } else { path });
+    if !start.exists() {
+        return format!("error: path '{path}' does not exist");
+    }
+    if !start.is_dir() {
+        return format!("error: path '{path}' is not a directory");
+    }
+    let label = if path.is_empty() || path == "." { ".".to_string() } else { display_path(&start, root) };
+    let mut out = format!("{label}/\n");
+    let mut shown = 0usize;
+    fn walk(dir: &Path, depth: usize, max: usize, prefix: &str, out: &mut String, shown: &mut usize) {
+        if depth > max || *shown >= 500 {
+            return;
+        }
+        let mut entries: Vec<_> = match fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.') && n != "target"
+            }).collect(),
+            Err(_) => return,
+        };
+        entries.sort_by(|a, b| {
+            let ad = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let bd = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            bd.cmp(&ad).then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+        let last = entries.len().saturating_sub(1);
+        for (i, e) in entries.iter().enumerate() {
+            if *shown >= 500 {
+                out.push_str("[... truncated at 500 entries]\n");
+                return;
+            }
+            *shown += 1;
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let branch = if i == last { "└── " } else { "├── " };
+            out.push_str(&format!("{prefix}{branch}{}{}\n",
+                e.file_name().to_string_lossy(), if is_dir { "/" } else { "" }));
+            if is_dir {
+                let next = format!("{prefix}{}", if i == last { "    " } else { "│   " });
+                walk(&e.path(), depth + 1, max, &next, out, shown);
+            }
+        }
+    }
+    walk(&start, 1, depth, "", &mut out, &mut shown);
+    out.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +655,21 @@ mod tests {
             assert!(spec["function"]["name"].is_string());
             assert_eq!(spec["function"]["parameters"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn tree_lists_dirs_first_and_respects_depth() {
+        let dir = tempdir();
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("src/nested/deep.rs"), "").unwrap();
+        fs::write(dir.join("README.md"), "hi").unwrap();
+        let out = tree(&json!({"path": ".", "depth": 2}), &dir);
+        assert!(out.contains("src/"), "{out}");
+        assert!(out.contains("main.rs"), "{out}");
+        assert!(!out.contains("deep.rs"), "depth 2 must hide level 3 contents: {out}");
+        assert!(out.find("src/").unwrap() < out.find("README.md").unwrap(), "{out}");
+        assert!(tree(&json!({"path": "nope"}), &dir).starts_with("error:"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
