@@ -130,6 +130,7 @@ pub fn parse_body(rest: &str) -> Option<Invocation<'_>> {
     Some(Invocation { name, args })
 }
 
+#[cfg(test)]
 pub fn parse(input: &str) -> Option<Invocation<'_>> {
     parse_body(input.strip_prefix('/')?)
 }
