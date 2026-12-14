@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTFLAGS: -Dwarnings
+
 jobs:
   build-test:
     runs-on: ubuntu-latest
