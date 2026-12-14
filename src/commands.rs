@@ -58,6 +58,12 @@ pub const BUILTINS: &[Spec] = &[
         summary: "list provider models or switch by number",
     },
     Spec {
+        name: "provider",
+        aliases: &["providers"],
+        args: "[list|add <name> <url> [model]|use <name>|remove <name>]",
+        summary: "saved providers menu (add/switch endpoints)",
+    },
+    Spec {
         name: "compact",
         aliases: &[],
         args: "[focus]",

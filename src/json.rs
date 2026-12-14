@@ -296,6 +296,11 @@ fn command_dispatch(
             let text = chat.models_command(args, ui);
             ui.info(&text);
         }
+        "provider" => {
+            let text = chat.provider_command(args);
+            ui.info(&text);
+            ui.model(chat.model_name());
+        }
         "compact" => {
             if let Err(e) = chat.compact(args, ui) {
                 emit(json!({"type": "error", "message": e.to_string()}));

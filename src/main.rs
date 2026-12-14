@@ -2,6 +2,7 @@ mod agent;
 mod commands;
 mod json;
 mod mcp;
+mod providers;
 mod session;
 mod skills;
 mod sse;
@@ -19,6 +20,8 @@ USAGE:
   rcode -p \"...\" -y     one-shot with tools auto-approved
   rcode --json          headless JSON mode: NDJSON commands on stdin,
                         NDJSON events on stdout, one session per process
+  rcode provider        menu to add/use/remove saved providers
+                        (also: provider list|add <name> <url> [model]|use|remove)
 
 OPTIONS:
   -p, --print <PROMPT>   non-interactive mode
@@ -62,6 +65,10 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("provider") {
+        return providers::cli(&argv[1..]);
+    }
     let mut prompt: Option<String> = None;
     let mut json_mode = false;
     let mut yes = false;
@@ -69,8 +76,10 @@ fn run() -> anyhow::Result<()> {
     let mut resume: Option<String> = None;
     let mut no_session = std::env::var_os("RCODE_NO_SESSION").is_some();
     let mut model = std::env::var("MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+    let mut model_set = std::env::var_os("MODEL").is_some();
     let mut base_url = std::env::var("OPENAI_BASE_URL")
         .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+    let mut base_set = std::env::var_os("OPENAI_BASE_URL").is_some();
     let mut fallback_models = parse_fallback_models(
         &std::env::var("FALLBACK_MODELS").unwrap_or_default(),
     );
@@ -108,7 +117,10 @@ fn run() -> anyhow::Result<()> {
             "-p" | "--print" => {
                 prompt = Some(args.next().ok_or_else(|| anyhow::anyhow!("-p needs a prompt"))?)
             }
-            "--model" => model = args.next().ok_or_else(|| anyhow::anyhow!("--model needs a value"))?,
+            "--model" => {
+                model = args.next().ok_or_else(|| anyhow::anyhow!("--model needs a value"))?;
+                model_set = true;
+            }
             "--fallback-models" => {
                 fallback_models = parse_fallback_models(
                     &args
@@ -117,7 +129,8 @@ fn run() -> anyhow::Result<()> {
                 )
             }
             "--base-url" => {
-                base_url = args.next().ok_or_else(|| anyhow::anyhow!("--base-url needs a value"))?
+                base_url = args.next().ok_or_else(|| anyhow::anyhow!("--base-url needs a value"))?;
+                base_set = true;
             }
             "--transient-retries" => {
                 transient_retries = args
@@ -145,11 +158,25 @@ fn run() -> anyhow::Result<()> {
         anyhow::bail!("--max-turns must be at least 1");
     }
 
+    // Saved active provider fills whatever flags/env did not set.
+    let mut provider_key = String::new();
+    if let Some(p) = providers::Store::load().active_provider().cloned() {
+        if !base_set {
+            base_url = p.base_url.clone();
+        }
+        if !model_set {
+            if let Some(m) = &p.model {
+                model = m.clone();
+            }
+        }
+        provider_key = p.api_key();
+    }
+    let env_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
     let cfg = Config {
         model,
         fallback_models,
         base_url,
-        api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+        api_key: if env_key.is_empty() { provider_key } else { env_key },
         max_turns,
         context_tokens,
         transient_retries,

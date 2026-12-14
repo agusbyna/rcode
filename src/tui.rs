@@ -45,6 +45,7 @@ pub enum In {
     Clear,
     SetModel(String),
     Models(String),
+    Provider(String),
     SetAutoApprove(bool),
     Compact(String),
     Status,
@@ -431,6 +432,15 @@ impl App {
                     self.warn("wait for the current turn before /models");
                 } else {
                     let _ = in_tx.send(In::Models(args.to_string()));
+                }
+                true
+            }
+            "provider" => {
+                if self.busy {
+                    self.blank();
+                    self.warn("wait for the current turn before /provider");
+                } else {
+                    let _ = in_tx.send(In::Provider(args.to_string()));
                 }
                 true
             }
@@ -826,6 +836,11 @@ pub fn run(
                 In::Models(arg) => {
                     let text = chat.models_command(&arg, &mut ui);
                     ui.info(&text);
+                }
+                In::Provider(arg) => {
+                    let text = chat.provider_command(&arg);
+                    ui.info(&text);
+                    ui.model(chat.model_name());
                 }
                 In::Status => ui.info(&chat.status()),
                 In::Mcp => ui.info(&chat.mcp_summary()),

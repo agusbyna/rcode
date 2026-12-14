@@ -436,6 +436,61 @@ impl Chat {
         self.auto_approve
     }
 
+    /// /provider command shared by TUI and JSON mode. Switching applies
+    /// live (base_url, api key, model) and persists as the active provider.
+    pub fn provider_command(&mut self, arg: &str) -> String {
+        let mut parts = arg.split_whitespace();
+        let mut store = crate::providers::Store::load();
+        match parts.next().unwrap_or("list") {
+            "list" | "" => store.list_text(),
+            "add" => {
+                let (name, url) = match (parts.next(), parts.next()) {
+                    (Some(n), Some(u)) => (n.to_string(), u.to_string()),
+                    _ => return "usage: /provider add <name> <base-url> [model]".into(),
+                };
+                let model = parts.next().map(str::to_string);
+                let replaced = store.add(crate::providers::Provider {
+                    name: name.clone(), base_url: url, model, api_key_env: None,
+                });
+                match store.save() {
+                    Ok(()) => format!("{} provider '{name}' — /provider use {name} to switch",
+                                      if replaced { "updated" } else { "added" }),
+                    Err(e) => format!("could not save providers: {e}"),
+                }
+            }
+            "use" => {
+                let name = match parts.next() {
+                    Some(n) => n.to_string(),
+                    None => return "usage: /provider use <name>".into(),
+                };
+                let Some(p) = store.get(&name).cloned() else {
+                    return format!("no provider named '{name}'");
+                };
+                self.cfg.base_url = p.base_url.clone();
+                self.cfg.api_key = p.api_key();
+                if let Some(m) = &p.model {
+                    self.set_model(m);
+                }
+                store.active = Some(name.clone());
+                let _ = store.save();
+                format!("provider: {name} ({}) model: {}", p.base_url, self.model)
+            }
+            "remove" | "delete" => {
+                let name = match parts.next() {
+                    Some(n) => n.to_string(),
+                    None => return "usage: /provider remove <name>".into(),
+                };
+                if store.remove(&name) {
+                    let _ = store.save();
+                    format!("deleted '{name}'")
+                } else {
+                    format!("no provider named '{name}'")
+                }
+            }
+            other => format!("unknown /provider subcommand '{other}' (list|add|use|remove)"),
+        }
+    }
+
     pub fn model_name(&self) -> &str {
         &self.model
     }

@@ -143,6 +143,10 @@ The first word after `/` is the name; the rest becomes its arguments.
 | `/models` | List the provider's model catalog (`GET /models`), numbered, active marked |
 | `/models <number\|name>` | Switch to that catalog model |
 | `/model default` | Return to the startup model |
+| `/provider` | List saved providers (active marked) |
+| `/provider add <name> <url> [model]` | Save a provider endpoint |
+| `/provider use <name>` | Switch endpoint/model live, persist as active |
+| `/provider remove <name>` | Delete a saved provider |
 | `/compact [focus]` | Summarize the conversation and replace the history |
 | `/permissions` | Show the approval mode |
 | `/permissions auto` | Auto-approve mutating tools and MCP calls |
@@ -158,6 +162,19 @@ The first word after `/` is the name; the rest becomes its arguments.
 `/diff` and `/cost` are local; `/model`, `/permissions`, `/compact`, `/mcp`,
 and `/status` update the agent state. `/init` and `/review` send a prompt to the
 model, so they use tools and approvals like a normal task.
+
+## Providers
+
+`rcode provider` opens a menu to add, use, and delete saved providers —
+named OpenAI-compatible endpoints stored in `~/.rcode/providers.json`.
+Non-interactive forms exist too: `rcode provider list`,
+`rcode provider add <name> <base-url> [model] [api-key-env]`,
+`rcode provider use <name>`, `rcode provider remove <name>`.
+The active provider supplies base URL and model when `--base-url`/`--model`
+flags and `OPENAI_BASE_URL`/`MODEL` env vars do not. API keys are never
+stored; a provider only names the env var that holds its key
+(e.g. `OPENAI_API_KEY`), and `OPENAI_API_KEY` itself always wins.
+Inside a session, `/provider` does the same without restarting.
 
 ## Headless JSON mode
 
