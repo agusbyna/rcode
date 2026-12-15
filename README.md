@@ -104,7 +104,8 @@ Tools: `bash`, `read`, `write`, `edit`, `glob`, `grep`.
 - `read` returns 200 lines by default (`limit` raises it); `grep` cuts each matching
   line to 200 characters.
 - Mutating tools (`bash`, `write`, `edit`) ask for approval in the TUI (`y` allows,
-  `n`/Esc denies); `-p` denies them unless `--yes` is passed.
+  `a` always allows — auto-approve for the rest of the session, `n`/Esc denies);
+  `-p` denies them unless `--yes` is passed.
 - Sessions persist as append-only JSONL under `~/.rcode/sessions/`
   (`RCODE_SESSION_DIR` overrides, `--no-session` / `RCODE_NO_SESSION` disables).
   `rcode --continue` resumes the newest session for this directory,

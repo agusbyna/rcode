@@ -136,10 +136,6 @@ pub fn parse_body(rest: &str) -> Option<Invocation<'_>> {
     Some(Invocation { name, args })
 }
 
-pub fn parse(input: &str) -> Option<Invocation<'_>> {
-    parse_body(input.strip_prefix('/')?)
-}
-
 pub fn find(name: &str) -> Option<&'static Spec> {
     let name = name.to_ascii_lowercase();
     BUILTINS.iter().find(|spec| {
@@ -259,12 +255,11 @@ mod tests {
 
     #[test]
     fn parses_name_and_args() {
-        let invocation = parse("/model gpt-4o-mini").unwrap();
+        let invocation = parse_body("model gpt-4o-mini").unwrap();
         assert_eq!(invocation.name, "model");
         assert_eq!(invocation.args, "gpt-4o-mini");
-        assert_eq!(parse("/help").unwrap().args, "");
-        assert!(parse("hello").is_none());
-        assert!(parse("/").is_none());
+        assert_eq!(parse_body("help").unwrap().args, "");
+        assert!(parse_body("   ").is_none());
     }
 
     #[test]

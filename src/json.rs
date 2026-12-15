@@ -16,7 +16,7 @@
 //! usage, info, model, auto_approve, pong, error, and exactly one terminal
 //! event per prompt: done or error.
 
-use crate::agent::{Chat, Config, Ui};
+use crate::agent::{Chat, Config, Decision, Ui};
 use crate::commands;
 use crate::tui::{INIT_PROMPT, REVIEW_PROMPT};
 use serde_json::{Value, json};
@@ -97,18 +97,19 @@ impl Ui for JsonUi {
         emit(json!({"type": "tool_done", "name": name, "output": output}));
     }
 
-    fn ask(&mut self, question: &str) -> bool {
+    fn ask(&mut self, question: &str) -> Decision {
         emit(json!({"type": "approval_request", "question": question}));
         loop {
             let Some(line) = self.next_line() else {
                 self.eof = true;
-                return false;
+                return Decision::Deny;
             };
             if line.trim().is_empty() {
                 continue;
             }
             match parse_input(&line) {
-                Ok(Input::Approval(approved)) => return approved,
+                Ok(Input::Approval(true)) => return Decision::Allow,
+                Ok(Input::Approval(false)) => return Decision::Deny,
                 Ok(_) => emit(json!({
                     "type": "error",
                     "message": "expected an approval response",

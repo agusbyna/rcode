@@ -1,6 +1,6 @@
 //! Tool schemas and execution. Every tool returns text for the model, errors included.
 
-use crate::agent::Ui;
+use crate::agent::{Decision, Ui};
 use globset::{Glob, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -74,14 +74,23 @@ pub fn exec(
     args: &Value,
     root: &Path,
     ui: &mut dyn Ui,
-    auto_approve: bool,
+    auto_approve: &mut bool,
 ) -> String {
     let preview = args.to_string();
     ui.tool_start(name, &preview);
-    if is_mutating(name) && !auto_approve && !ui.ask(&format!("allow {name}? {preview}")) {
-        let denied = format!("tool '{name}' denied by user");
-        ui.tool_done(name, &denied);
-        return denied;
+    if is_mutating(name) && !*auto_approve {
+        match ui.ask(&format!("allow {name}? {preview}")) {
+            Decision::Deny => {
+                let denied = format!("tool '{name}' denied by user");
+                ui.tool_done(name, &denied);
+                return denied;
+            }
+            Decision::AlwaysAllow => {
+                *auto_approve = true;
+                ui.auto_approve(true);
+            }
+            Decision::Allow => {}
+        }
     }
     let result = clip(run(name, args, root));
     ui.tool_done(name, &result);

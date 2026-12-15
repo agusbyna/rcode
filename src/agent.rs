@@ -11,12 +11,21 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Answer to an approval prompt. `AlwaysAllow` also flips the session's
+/// auto-approve mode on, so later mutating tools stop asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    AlwaysAllow,
+    Deny,
+}
+
 pub trait Ui {
     fn token(&mut self, text: &str);
     fn tool_start(&mut self, name: &str, args: &str);
     fn tool_done(&mut self, name: &str, output: &str);
     /// Blocking confirmation for mutating tools.
-    fn ask(&mut self, question: &str) -> bool;
+    fn ask(&mut self, question: &str) -> Decision;
     /// Token usage from one provider request, when the provider reports it.
     fn usage(&mut self, prompt: u64, completion: u64) {
         let _ = (prompt, completion);
@@ -51,9 +60,9 @@ impl Ui for Headless {
         let first = output.lines().next().unwrap_or("");
         eprintln!("\n[tool done] {name}: {first}");
     }
-    fn ask(&mut self, question: &str) -> bool {
+    fn ask(&mut self, question: &str) -> Decision {
         eprintln!("\n[confirm] {question} -> {}", if self.approve { "yes" } else { "no" });
-        self.approve
+        if self.approve { Decision::Allow } else { Decision::Deny }
     }
     fn info(&mut self, text: &str) {
         eprintln!("\n[info] {text}");
@@ -751,14 +760,23 @@ impl Chat {
 
     fn exec_tool(&mut self, name: &str, args: &Value, ui: &mut dyn Ui) -> String {
         let Some(index) = self.mcp_tools.iter().position(|t| t.exposed == name) else {
-            return tools::exec(name, args, &self.root, ui, self.auto_approve);
+            return tools::exec(name, args, &self.root, ui, &mut self.auto_approve);
         };
         let spec = self.mcp_tools[index].clone();
         ui.tool_start(name, &args.to_string());
-        if !self.auto_approve && !ui.ask(&format!("allow MCP tool {name}?")) {
-            let denied = format!("tool '{name}' denied by user");
-            ui.tool_done(name, &denied);
-            return denied;
+        if !self.auto_approve {
+            match ui.ask(&format!("allow MCP tool {name}?")) {
+                Decision::Deny => {
+                    let denied = format!("tool '{name}' denied by user");
+                    ui.tool_done(name, &denied);
+                    return denied;
+                }
+                Decision::AlwaysAllow => {
+                    self.auto_approve = true;
+                    ui.auto_approve(true);
+                }
+                Decision::Allow => {}
+            }
         }
         let result = match self.mcp[spec.server].call(&spec.real, args.clone()) {
             Ok(text) => text,

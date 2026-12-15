@@ -1,6 +1,6 @@
 //! TUI: transcript + input, agent runs on a worker thread and asks for approval.
 
-use crate::agent::{Chat, Config, Ui};
+use crate::agent::{Chat, Config, Decision, Ui};
 use crate::commands;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -31,7 +31,7 @@ pub enum Ev {
     Token(String),
     ToolStart(String, String),
     ToolDone(String, String),
-    Ask(String, Sender<bool>),
+    Ask(String, Sender<Decision>),
     Notice(String),
     Usage(u64, u64),
     Info(String),
@@ -71,12 +71,12 @@ impl Ui for TuiUi {
     fn tool_done(&mut self, name: &str, output: &str) {
         let _ = self.tx.send(Ev::ToolDone(name.to_string(), output.to_string()));
     }
-    fn ask(&mut self, question: &str) -> bool {
+    fn ask(&mut self, question: &str) -> Decision {
         let (reply_tx, reply_rx) = mpsc::channel();
         if self.tx.send(Ev::Ask(question.to_string(), reply_tx)).is_err() {
-            return false;
+            return Decision::Deny;
         }
-        reply_rx.recv().unwrap_or(false)
+        reply_rx.recv().unwrap_or(Decision::Deny)
     }
     fn usage(&mut self, prompt: u64, completion: u64) {
         let _ = self.tx.send(Ev::Usage(prompt, completion));
@@ -101,7 +101,7 @@ struct App {
     draft: Vec<char>,
     busy: bool,
     started: Option<Instant>,
-    confirm: Option<(String, Sender<bool>)>,
+    confirm: Option<(String, Sender<Decision>)>,
     follow: bool,
     scroll: u16,
     total_lines: usize,
@@ -878,6 +878,25 @@ pub fn run(
     result
 }
 
+fn confirm_key(code: KeyCode) -> Option<Decision> {
+    match code {
+        KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(Decision::Allow),
+        KeyCode::Char('a' | 'A') => Some(Decision::AlwaysAllow),
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Decision::Deny),
+        _ => None,
+    }
+}
+
+fn answer_confirm(app: &mut App, decision: Decision) {
+    if let Some((_, reply)) = app.confirm.take() {
+        let _ = reply.send(decision);
+        app.busy = true;
+        if decision == Decision::AlwaysAllow {
+            app.auto_approve = true;
+        }
+    }
+}
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -910,16 +929,8 @@ fn event_loop(
                     return Ok(());
                 }
                 if app.confirm.is_some() {
-                    let decision = match key.code {
-                        KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(true),
-                        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
-                        _ => None,
-                    };
-                    if let Some(allow) = decision {
-                        if let Some((_, reply)) = app.confirm.take() {
-                            let _ = reply.send(allow);
-                            app.busy = true;
-                        }
+                    if let Some(decision) = confirm_key(key.code) {
+                        answer_confirm(app, decision);
                     }
                     continue;
                 }
@@ -1019,7 +1030,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
 
     let (footer_text, footer_style) = if let Some((question, _)) = &app.confirm {
         (
-            format!(" {question}  [y] allow  [n] deny"),
+            format!(" {question}  [y] allow  [a] always allow  [n] deny"),
             Style::default().fg(Color::Yellow),
         )
     } else if app.busy {
@@ -1076,6 +1087,20 @@ mod tests {
     fn typed(app: &mut App, text: &str) {
         app.input = text.chars().collect();
         app.cursor = app.input.len();
+    }
+
+    #[test]
+    fn always_allow_answer_turns_auto_approve_on() {
+        let mut app = app();
+        let (tx, rx) = mpsc::channel();
+        app.confirm = Some(("allow write?".into(), tx));
+        assert_eq!(confirm_key(KeyCode::Char('y')), Some(Decision::Allow));
+        assert_eq!(confirm_key(KeyCode::Char('a')), Some(Decision::AlwaysAllow));
+        assert_eq!(confirm_key(KeyCode::Esc), Some(Decision::Deny));
+        answer_confirm(&mut app, Decision::AlwaysAllow);
+        assert!(app.auto_approve);
+        assert!(app.busy);
+        assert_eq!(rx.try_recv().unwrap(), Decision::AlwaysAllow);
     }
 
     #[test]
